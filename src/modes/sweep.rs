@@ -130,3 +130,45 @@ fn publish(shared: &parking_lot::Mutex<crate::state::Shared>, row: &[f32]) {
     let span = sw.end_hz - sw.start_hz;
     s.spectrum.push(r, c, span);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modes::testutil::Harness;
+
+    fn median(v: &[f32]) -> f32 {
+        let mut s = v.to_vec();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        s[s.len() / 2]
+    }
+
+    /// Stitching hops must put every station at its real frequency, with no holes or NaNs —
+    /// the class of bug behind "the band shifts right with each hop".
+    #[test]
+    fn stations_land_on_their_frequencies_across_hops() {
+        let (start, end, bin) = (88.0e6, 100.0e6, 10e3);
+        let mut h = Harness::start("sweep", |_| {}, move |ctx| run(ctx, Params { start_hz: start, end_hz: end, bin_hz: bin, interval_s: 0.0 }));
+        assert!(h.wait_for(90, |s| s.sweep.sweeps >= 1), "no sweep finished");
+        let (bins, hold) = { let s = h.shared.lock(); (s.sweep.bins.clone(), s.sweep.peak_hold.clone()) };
+        h.finish().unwrap();
+        assert_eq!(bins.len(), ((end - start) / bin).ceil() as usize);
+        assert!(bins.iter().all(|v| v.is_finite()), "unfilled bins");
+        assert!(hold.iter().zip(&bins).all(|(p, v)| p >= v), "peak hold below live");
+        let floor = median(&bins);
+        let at = |f: f64| { let i = ((f - start) / bin) as usize; bins[i.saturating_sub(2)..(i + 3).min(bins.len())].iter().cloned().fold(f32::MIN, f32::max) };
+        // simulated FM stations in range (sdr::sim world)
+        for f in [88.6e6, 91.2e6, 94.7e6, 98.0e6] {
+            assert!(at(f) > floor + 15.0, "{:.1} MHz only {:.1} dB over floor", f / 1e6, at(f) - floor);
+        }
+        // and nothing ghosted into the empty stretch between stations
+        for f in [90.0e6, 93.0e6, 96.5e6] {
+            assert!(at(f) < floor + 8.0, "ghost signal at {:.1} MHz ({:.1} dB over floor)", f / 1e6, at(f) - floor);
+        }
+    }
+
+    #[test]
+    fn rejects_inverted_range() {
+        let mut h = Harness::start("sweep-bad", |_| {}, |ctx| run(ctx, Params { start_hz: 100e6, end_hz: 90e6, bin_hz: 10e3, interval_s: 0.0 }));
+        assert!(h.finish().is_err());
+    }
+}

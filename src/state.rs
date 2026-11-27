@@ -547,3 +547,69 @@ mod disc_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod disc_save_tests {
+    use super::*;
+    use crate::modes::testutil::temp_dir;
+
+    #[test]
+    fn unreadable_file_is_kept_aside_not_overwritten() {
+        let dir = temp_dir("disc-bad");
+        std::fs::write(dir.join("discoveries.json"), "{ not json").unwrap();
+        let mut d = Discoveries::default();
+        d.load(&dir);
+        assert!(d.items.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("discoveries.unreadable.json")).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// serde_json writes NaN as null, which would make the next load fail and lose the list.
+    #[test]
+    fn non_finite_values_still_round_trip() {
+        let dir = temp_dir("disc-nan");
+        let mut d = Discoveries::default();
+        d.record(145.5e6, f64::NAN, f32::NEG_INFINITY, f32::NAN, "spectrum", "");
+        d.save(&dir);
+        assert!(!d.dirty && !dir.join("discoveries.json.tmp").exists());
+        let mut e = Discoveries::default();
+        e.load(&dir);
+        assert_eq!(e.items.len(), 1);
+        assert!(!dir.join("discoveries.unreadable.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_waits_three_seconds_between_writes() {
+        let dir = temp_dir("disc-auto");
+        let mut d = Discoveries::default();
+        d.record(100e6, 200e3, -30.0, 30.0, "discover", "");
+        d.autosave(&dir); // first change: saved right away
+        assert!(dir.join("discoveries.json").exists() && !d.dirty);
+        d.record(200e6, 10e3, -30.0, 30.0, "discover", "");
+        d.autosave(&dir); // too soon: stays dirty
+        assert!(d.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merging_rules() {
+        let mut d = Discoveries::default();
+        // FM broadcast snaps to the 50 kHz grid and merges within ±80 kHz
+        assert!(d.record(98.02e6, 150e3, -30.0, 30.0, "discover", "FM broadcast"));
+        assert!(!d.record(97.97e6, 150e3, -30.0, 30.0, "spectrum", ""));
+        assert_eq!(d.items[0].freq, 98.0e6);
+        // adjacent 12.5 kHz PMR channels stay separate
+        assert!(d.record(446.00625e6, 8e3, -50.0, 20.0, "scanner", "NFM"));
+        assert!(d.record(446.01875e6, 8e3, -50.0, 20.0, "scanner", "NFM"));
+        assert_eq!(d.items.len(), 3);
+        // a decoder's verdict replaces a generic guess, but discover never overwrites one
+        assert!(!d.record(446.00625e6, 8e3, -50.0, 20.0, "hunt", "DMR"));
+        assert!(!d.record(446.00625e6, 8e3, -50.0, 20.0, "discover", "narrow"));
+        let pmr = d.items.iter().find(|f| f.freq == 446.00625e6).unwrap();
+        assert_eq!(pmr.kind, "DMR");
+        assert_eq!(pmr.hits, 3);
+        // sorted by frequency
+        assert!(d.items.windows(2).all(|w| w[0].freq <= w[1].freq));
+    }
+}

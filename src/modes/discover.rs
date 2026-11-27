@@ -199,3 +199,45 @@ mod tests {
         assert!(guess_kind(99.0e6, 200e3).starts_with("FM broadcast"));
     }
 }
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use crate::modes::testutil::Harness;
+    use crate::state::Finding;
+
+    /// A DISCOVER pass finds the simulated FM station, classifies it, and the list on disk
+    /// keeps an existing favourite.
+    #[test]
+    fn pass_records_findings_and_saves_them() {
+        let fav = Finding { freq: 300e6, favourite: true, note: "keep me".into(), hits: 1, ..Default::default() };
+        let mut h = Harness::start("discover", move |s| s.discoveries.items.push(fav), |ctx| {
+            run(ctx, Params { start_hz: 97.0e6, end_hz: 100.0e6, dwell_ms: 250, threshold_db: 12.0 })
+        });
+        assert!(h.wait_for(60, |s| s.discover.as_ref().is_some_and(|d| d.pass >= 2)), "first pass never finished");
+        h.finish().unwrap();
+        assert!(h.shared.lock().discover.is_none(), "progress not cleared on stop");
+        let saved: Vec<Finding> = serde_json::from_str(&std::fs::read_to_string(h.dir.join("discoveries.json")).expect("not saved on stop")).unwrap();
+        let fm = saved.iter().find(|f| (f.freq - 98.0e6).abs() < 80e3).expect("98.0 MHz not found");
+        assert!(fm.sources.iter().any(|s| s == "discover"));
+        assert!(fm.kind.starts_with("FM broadcast"), "{}", fm.kind);
+        assert!(saved.iter().any(|f| f.favourite && f.note == "keep me"), "favourite lost");
+    }
+
+    #[test]
+    fn regions_ignore_dc_spike_edges_and_weak_bumps() {
+        let n = 2048;
+        let mut row = vec![-80.0f32; n];
+        for i in n / 2 - 1..=n / 2 + 1 { row[i] = -30.0; } // DC spike
+        for i in 5..15 { row[i] = -30.0; } // filter roll-off edge
+        for i in 1000..1010 { row[i] = -70.0; } // +10 dB, under a 12 dB threshold
+        assert!(regions(&row, 100e6, 2.4e6, 12.0).is_empty());
+    }
+
+    #[test]
+    fn spur_and_band_guesses() {
+        assert!(guess_kind(28.8e6 * 5.0, 1e3).contains("spur"));
+        assert!(guess_kind(446.05e6, 10e3).starts_with("PMR446"));
+        assert!(guess_kind(55e6, 10e3).starts_with("narrow"));
+    }
+}

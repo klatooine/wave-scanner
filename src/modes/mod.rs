@@ -12,6 +12,8 @@ pub mod spectrum;
 pub mod sweep;
 pub mod tv;
 pub mod weather;
+#[cfg(test)]
+pub mod testutil;
 
 use crate::config::Config;
 use crate::state::{ActiveInfo, ModeKind, Shared};
