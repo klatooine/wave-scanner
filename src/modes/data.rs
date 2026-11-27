@@ -376,3 +376,54 @@ fn hunt(ctx: Ctx, band: (f64, f64)) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modes::testutil::Harness;
+
+    #[test]
+    fn find_channels_keeps_narrow_carriers_on_the_6_25k_grid() {
+        let n = 2048;
+        let bin = RATE as f64 / n as f64; // ~586 Hz
+        let center = 446.1e6;
+        let mut row = vec![-90.0f32; n];
+        let narrow = 446.30625e6; // 12 kHz wide channel
+        let i = ((narrow - (center - RATE as f64 / 2.0)) / bin) as usize;
+        for k in i - 10..=i + 10 { row[k] = -50.0 - 2.0 * (k as f32 - i as f32).abs(); }
+        // a 100 kHz wide blob (broadcast/data) is not a hunt channel
+        for k in 300..470 { row[k] = -50.0; }
+        // nor the DC spike
+        for k in n / 2 - 2..=n / 2 + 2 { row[k] = -40.0; }
+        let ch = find_channels(&row, center);
+        assert_eq!(ch.len(), 1, "{ch:?}");
+        let (f, _, snr, bw) = ch[0];
+        assert_eq!(f, narrow);
+        assert!(snr > 30.0 && (2_500.0..=22_000.0).contains(&bw));
+    }
+
+    /// HUNT over PMR446 finds the simulated walkie-talkie and reports it as not decodable data.
+    #[test]
+    fn hunt_finds_the_pmr_channel() {
+        let mut h = Harness::start("hunt", |_| {}, |ctx| run(ctx, Params { proto: Proto::Hunt, custom_hz: 0.0, band: (446.0e6, 446.2e6) }));
+        let near = |s: &crate::state::Shared| s.data.hunt.values().any(|f| (f.freq - 446.00625e6).abs() < 1.0);
+        assert!(h.wait_for(60, near), "PMR channel not found");
+        h.finish().unwrap();
+        let s = h.shared.lock();
+        let f = s.data.hunt.values().find(|f| (f.freq - 446.00625e6).abs() < 1.0).unwrap();
+        assert!(f.decoded.is_empty(), "analog voice decoded as {:?}", f.decoded);
+        assert!(f.snr_db > 10.0);
+        assert!(s.data.hunt.values().all(|f| (446.0e6..=446.2e6).contains(&f.freq)), "finding outside the band");
+    }
+
+    /// The ACARS path end to end: three channels at once, simulated airliner messages decoded.
+    #[test]
+    fn acars_decodes_simulated_messages() {
+        let mut h = Harness::start("acars", |_| {}, |ctx| run(ctx, Params { proto: Proto::Acars, custom_hz: 0.0, band: (0.0, 0.0) }));
+        assert!(h.wait_for(60, |s| s.data.messages.iter().any(|m| m.d.from.contains("EC-MLD"))), "no ACARS message decoded");
+        h.finish().unwrap();
+        let s = h.shared.lock();
+        assert!(s.data.messages.iter().all(|m| m.d.proto == "ACARS"));
+        assert!(s.data.entities.values().any(|e| e.id.contains("EC-MLD") || e.name.contains("EC-MLD")));
+    }
+}

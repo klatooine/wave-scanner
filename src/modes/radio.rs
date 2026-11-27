@@ -397,3 +397,75 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
     ctx.shared.lock().radio.recording = None;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modes::testutil::Harness;
+
+    const PMR1: f64 = 446.00625e6; // the only active channel in the simulator's PMR446 band
+
+    fn pmr_scan(squelch_db: f32) -> Params {
+        Params {
+            freq_hz: PMR1,
+            demod: Demod::Nfm,
+            squelch_db,
+            volume: 0.0,
+            scan: Some(ScanCfg { start_hz: PMR1, end_hz: 446.09375e6, step_hz: 12_500.0, voice_only: false }),
+        }
+    }
+
+    /// Simulator noise in a 12.5 kHz channel sits at about -55 dB; -45 dB is a sensible squelch.
+    const SQUELCH: f32 = -45.0;
+
+    /// The scanner must stop on the busy channel, log the hit and add it to the findings.
+    #[test]
+    fn scanner_stops_on_the_active_channel() {
+        let mut h = Harness::start("radio-scan", |_| {}, |ctx| run(ctx, pmr_scan(SQUELCH)));
+        assert!(h.wait_for(60, |s| s.radio.hits.len() >= 2), "scanner never stopped twice");
+        let (hits, thresh, found) = {
+            let s = h.shared.lock();
+            (s.radio.hits.clone(), s.radio.scan_threshold, s.discoveries.items.iter().any(|f| (f.freq - PMR1).abs() < 1.0 && f.sources.iter().any(|x| x == "scanner")))
+        };
+        h.finish().unwrap();
+        assert!(hits.iter().any(|(_, f, _)| (f - PMR1).abs() < 1.0), "never stopped on the busy channel");
+        for (_, f, _) in &hits { assert!((f - PMR1).abs() < 1.0, "stopped on {:.5} MHz", f / 1e6); }
+        assert!(thresh >= SQUELCH, "threshold below the squelch: {thresh}");
+        assert!(found, "hit not added to findings");
+    }
+
+    /// Lock-out takes the channel out of the rotation for the rest of the scan.
+    #[test]
+    fn lockout_skips_channel() {
+        let mut h = Harness::start("radio-lock", |_| {}, |ctx| run(ctx, pmr_scan(SQUELCH)));
+        assert!(h.wait_for(60, |s| s.radio.squelch_open && (s.radio.freq_hz - PMR1).abs() < 1.0), "never stopped on the busy channel");
+        h.tx.send(Cmd::ScanSkip { lockout: true }).unwrap();
+        assert!(h.wait_for(10, |s| s.radio.lockouts.iter().any(|f| (f - PMR1).abs() < 1.0)), "lockout not recorded");
+        let on_pmr1 = |s: &crate::state::Shared| s.radio.hits.iter().filter(|(_, f, _)| (f - PMR1).abs() < 1.0).count();
+        let before = on_pmr1(&h.shared.lock());
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        let s = h.shared.lock();
+        assert_eq!(on_pmr1(&s), before, "stopped again on a locked-out channel");
+        assert!((s.radio.freq_hz - PMR1).abs() > 1.0);
+    }
+
+    /// KNOWN BUG (found by this test, not fixed yet): with the squelch below the noise, the
+    /// scanner treats noise as activity on the first channel and sits there until the 20 s
+    /// release. The noise floor is only learned when it hops, and on each new channel it opens
+    /// on noise again, so it needs about 8 × 20 s before the learned floor takes over.
+    #[test]
+    #[ignore = "known bug: squelch below noise stalls the scanner ~20 s per channel"]
+    fn squelch_below_noise_does_not_stall_the_scanner() {
+        let mut h = Harness::start("radio-low-sq", |_| {}, |ctx| run(ctx, pmr_scan(-100.0)));
+        // the scan starts on the busy channel; after its burst it must move on within a few seconds
+        // and visit several channels, not sit on noise
+        let mut seen = std::collections::BTreeSet::new();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while std::time::Instant::now() < until {
+            seen.insert(h.shared.lock().radio.freq_hz as u64);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(seen.len() >= 4, "only visited {} channels in 12 s: {seen:?}", seen.len());
+        assert!(h.shared.lock().radio.scan_threshold > -100.0, "noise floor never learned");
+    }
+}
