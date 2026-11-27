@@ -91,7 +91,8 @@ src/
   map.rs             OpenFreeMap vector tiles: MVT decoder, disk cache, radar projection
   decoders/          ACARS, AIS, APRS, POCSAG, DMR (+ shared DPLL / HDLC / CRC blocks)
   orbit.rs           TLE (Celestrak, cached), SGP4, look angles, Doppler, passes
-  ui/                theme, custom widgets (waterfall, radar, constellation, sky plot), pages
+  ui/                theme, custom widgets (waterfall, radar, constellation, sky plot)
+  ui/pages/          one file per page (spectrum, sweep, adsb, weather, radio, data, ism, tv, logs, settings, docs)
 ```
 
 ## License
