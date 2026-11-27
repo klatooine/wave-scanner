@@ -1,0 +1,399 @@
+//! Analog radio receiver: WFM (broadcast), NFM (PMR446, marine, ham), AM (airband) with
+//! squelch, audio output and a squelch-driven frequency scanner.
+use super::{Cmd, Ctx, Demod, ScanCfg};
+use crate::audio::{AudioOut, AUDIO_RATE};
+use crate::dsp::{self, Decim, DecimReal, DcBlock, Deemph, FmDemod, Nco, Spectrum};
+use crate::sdr;
+use crate::state::ModeKind;
+use anyhow::Result;
+use std::time::{Duration, Instant};
+
+pub const RATE: u32 = 1_152_000; // 24 × 48k
+const OFFSET: f64 = 250_000.0;
+const STAGE1: usize = 4; // → 288 kHz
+const STAGE2: usize = 6; // → 48 kHz
+const MID: f32 = (RATE as usize / STAGE1) as f32;
+
+#[derive(Clone, Debug)]
+pub struct Params {
+    pub freq_hz: f64,
+    pub demod: Demod,
+    pub squelch_db: f32,
+    pub volume: f32,
+    pub scan: Option<ScanCfg>,
+}
+
+struct Chain {
+    demod: Demod,
+    stage2: Decim,
+    fm: FmDemod,
+    deemph: Deemph,
+    audio_lp: DecimReal,
+    dc: DcBlock,
+    am_agc: f32,
+}
+
+impl Chain {
+    fn new(d: Demod) -> Self {
+        let ch_bw = match d { Demod::Nfm => 6_500.0, Demod::Am => 5_000.0, Demod::Wfm => 100_000.0 };
+        Self {
+            demod: d,
+            stage2: Decim::new(STAGE2, ch_bw / MID, 127),
+            fm: match d {
+                Demod::Wfm => FmDemod::new(75_000.0, MID),
+                _ => FmDemod::new(5_000.0, AUDIO_RATE as f32),
+            },
+            deemph: Deemph::new(50e-6, MID),
+            audio_lp: DecimReal::new(STAGE2, 15_000.0 / MID, 63),
+            dc: DcBlock::new(),
+            am_agc: 0.1,
+        }
+    }
+}
+
+pub fn run(ctx: Ctx, p: Params) -> Result<()> {
+    let mut freq = p.freq_hz;
+    let mut src = sdr::open(&ctx.cfg, (freq - OFFSET) as u32, RATE)?;
+    ctx.set_active(ModeKind::Radio, freq, RATE as f64, src.describe(), p.demod.name().into());
+    crate::okay!("radio", "{} {:.4} MHz", p.demod.name(), freq / 1e6);
+    let audio = match AudioOut::new() {
+        Ok(a) => Some(a),
+        Err(e) => {
+            crate::warn!("audio", "no audio output: {e} — signal meter only");
+            None
+        }
+    };
+    let mut nco = Nco::new(-OFFSET, RATE as f64);
+    let mut stage1 = Decim::new(STAGE1, 120_000.0 / RATE as f32, 63);
+    let mut chain = Chain::new(p.demod);
+    let mut squelch = p.squelch_db;
+    let mut volume = p.volume;
+    let mut scan = p.scan.clone();
+    let mut spec = Spectrum::new(1024);
+    let chunk = (RATE / 20) as usize;
+    let (mut iq, mut mid, mut ch, mut af, mut af2) = (vec![], vec![], vec![], vec![], vec![]);
+    let mut rds = crate::dsp::rds::RdsDecoder::new(MID);
+    let mut rds_freq = freq;
+    let mut closed_since = Instant::now();
+    let mut opened_at: Option<Instant> = None;
+    let mut settle = 0u32;
+    // walkie-talkie extras (NFM): CTCSS tone + digital signalling decoders on the same channel
+    let mut ctcss = dsp::ctcss::Ctcss::new();
+    let mut tone: Option<f32> = None;
+    let mut dmr = crate::decoders::dmr::DmrDecoder::new(48_000.0);
+    let mut pocsag = crate::decoders::pocsag::PocsagDecoder::new(48_000.0);
+    let mut decoded = vec![];
+    // scanner: noise floor learned from the channels it passes, so a too-low squelch can't stall it
+    let mut floor_hist: std::collections::VecDeque<f32> = Default::default();
+    let mut lockouts: Vec<f64> = vec![];
+    let mut force_hop = false;
+    // manual tuning during a scan pauses it here; RESUME continues from this position
+    let mut paused: Option<f64> = None;
+    // blind voice/digital analysis of the current transmission (NFM)
+    let mut probe = dsp::probe::Probe::default();
+    let mut kind: Option<(String, bool)> = None; // (description, digital)
+    let mut probe_at: Option<Instant> = None;
+    let mut status = String::new();
+    let mut wav: Option<(hound::WavWriter<std::io::BufWriter<std::fs::File>>, std::path::PathBuf, u64)> = None;
+    let set_scan = |s: &mut crate::state::Shared, sc: &Option<ScanCfg>| {
+        s.radio.scan_range = sc.as_ref().map(|c| (c.start_hz, c.end_hz, c.step_hz));
+        let n = sc.as_ref().map(|c| (((c.end_hz - c.start_hz) / c.step_hz).floor() as usize + 1).min(8000)).unwrap_or(0);
+        s.radio.scan_levels = vec![f32::NAN; n];
+    };
+    set_scan(&mut ctx.shared.lock(), &scan);
+    {
+        let mut s = ctx.shared.lock();
+        if chain.demod == Demod::Wfm {
+            if rds.info.groups > 0 { s.radio.rds = Some(rds.info.clone()); }
+            s.radio.stereo = rds.stereo;
+            if let Some(n) = rds.info.label() { s.learn_station(freq, &n, &ctx.cfg.data_dir); }
+        } else {
+            s.radio.rds = None;
+            s.radio.stereo = false;
+        }
+        s.radio.freq_hz = freq;
+        s.radio.audio_ok = audio.is_some();
+        s.radio.scanning = scan.is_some();
+    }
+    while !ctx.stopped() {
+        let mut retune = None;
+        while let Ok(c) = ctx.rx.try_recv() {
+            match c {
+                Cmd::Tune(f) => {
+                    if scan.is_some() && paused.is_none() {
+                        paused = Some(freq);
+                        crate::info!("radio", "scan paused at {:.4} MHz (tuned by hand)", freq / 1e6);
+                    }
+                    retune = Some(f);
+                }
+                Cmd::ScanResume => {
+                    if let Some(p) = paused.take() {
+                        crate::info!("radio", "scan resumed from {:.4} MHz", p / 1e6);
+                        retune = Some(p);
+                        force_hop = true;
+                    }
+                }
+                Cmd::Gain(g) => src.set_gain(g)?,
+                Cmd::Demod(d) => {
+                    chain = Chain::new(d);
+                    ctx.update_active(|a| a.detail = d.name().into());
+                    crate::info!("radio", "demod → {}", d.name());
+                }
+                Cmd::Squelch(s) => squelch = s,
+                Cmd::ScanSkip { lockout } => {
+                    if lockout && !lockouts.iter().any(|f| (f - freq).abs() < 1.0) {
+                        lockouts.push(freq);
+                        crate::info!("radio", "locked out {:.4} MHz", freq / 1e6);
+                    }
+                    force_hop = true;
+                }
+                Cmd::Record(on) => {
+                    if let Some((w, p, n)) = wav.take() {
+                        let _ = w.finalize();
+                        crate::okay!("radio", "recording saved: {} ({:.0} s)", p.display(), n as f64 / AUDIO_RATE as f64);
+                    }
+                    if on {
+                        let name = format!("{}_{:.4}MHz_{}.wav", chrono::Local::now().format("%Y%m%d_%H%M%S"), freq / 1e6, chain.demod.name());
+                        let p = ctx.cfg.subdir("radio").join(name);
+                        let spec = hound::WavSpec { channels: 1, sample_rate: AUDIO_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+                        match hound::WavWriter::create(&p, spec) {
+                            Ok(w) => { crate::okay!("radio", "recording audio → {}", p.display()); wav = Some((w, p, 0)); }
+                            Err(e) => crate::error!("radio", "cannot record: {e}"),
+                        }
+                    }
+                }
+                Cmd::Volume(v) => volume = v,
+                Cmd::Scan(s) => {
+                    if let Some(sc) = &s {
+                        crate::info!("radio", "scanning {:.4}–{:.4} MHz step {:.1} kHz", sc.start_hz / 1e6, sc.end_hz / 1e6, sc.step_hz / 1e3);
+                        retune = Some(sc.start_hz);
+                    } else {
+                        crate::info!("radio", "scan stopped at {:.4} MHz", freq / 1e6);
+                    }
+                    {
+                        let mut sh = ctx.shared.lock();
+                        sh.radio.scanning = s.is_some();
+                        set_scan(&mut sh, &s);
+                    }
+                    scan = s;
+                    paused = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(f) = retune {
+            ctcss.reset();
+            probe = Default::default();
+            kind = None;
+            probe_at = None;
+            tone = None;
+            freq = f;
+            src.set_center((freq - OFFSET) as u32)?;
+            settle = 2;
+            ctx.update_active(|a| a.center_hz = f);
+            ctx.shared.lock().radio.freq_hz = f;
+        }
+        src.read(&mut iq, chunk)?;
+        nco.mix(&mut iq);
+        stage1.process(&iq, &mut mid);
+        spec.feed(&mid);
+        if let Some(r) = spec.take_db() {
+            ctx.publish_spectrum(r, freq, MID as f64);
+        }
+        if settle > 0 {
+            settle -= 1;
+            continue;
+        }
+        // demodulate
+        let sig;
+        match chain.demod {
+            Demod::Wfm => {
+                sig = dsp::power_db(&mid);
+                chain.fm.process(&mid, &mut af);
+                if (rds_freq - freq).abs() > 1.0 {
+                    rds = crate::dsp::rds::RdsDecoder::new(MID);
+                    rds_freq = freq;
+                    let mut s = ctx.shared.lock();
+                    s.radio.rds = None;
+                    s.radio.stereo = false;
+                }
+                rds.process(&af);
+                chain.deemph.process(&mut af);
+                chain.audio_lp.process(&af, &mut af2);
+            }
+            Demod::Nfm => {
+                chain.stage2.process(&mid, &mut ch);
+                sig = dsp::power_db(&ch);
+                chain.fm.process(&ch, &mut af2);
+                if sig > squelch {
+                    if let Some(r) = ctcss.push(&af2) {
+                        if r != tone {
+                            if let Some(t) = r {
+                                let code = dsp::ctcss::pmr_code(t).map(|c| format!(" (walkie privacy code {c})")).unwrap_or_default();
+                                crate::data!("radio", "{:.5} MHz CTCSS tone {t:.1} Hz{code}", freq / 1e6);
+                            }
+                            tone = r;
+                        }
+                    }
+                } else {
+                    ctcss.reset();
+                }
+                // classify the transmission ~1.2 s after the squelch opens
+                if sig > squelch {
+                    probe.push(&ch, 0.0);
+                    let t = *probe_at.get_or_insert_with(Instant::now);
+                    if kind.is_none() && t.elapsed() > Duration::from_millis(1200) {
+                        let r = probe.analyze("");
+                        let digital = r.levels >= 2;
+                        crate::debug!("radio", "{:.4} MHz looks like: {}", freq / 1e6, r.kind);
+                        kind = Some((format!("{}{}", r.kind, r.baud.map(|b| format!(" · {b:.0} sym/s")).unwrap_or_default()), digital));
+                        if let Some((k, _)) = &kind { ctx.shared.lock().discoveries.record(freq, 12_500.0, sig, 0.0, "radio", k); }
+                    }
+                } else if probe_at.map(|t| t.elapsed() > Duration::from_secs(3)).unwrap_or(false) {
+                    probe = Default::default();
+                    probe_at = None;
+                    kind = None;
+                }
+                decoded.clear();
+                dmr.process(&ch, &mut decoded);
+                pocsag.process(&ch, &mut decoded);
+                if !decoded.is_empty() {
+                    let mut sh = ctx.shared.lock();
+                    for d in decoded.drain(..) {
+                        crate::data!(d.proto, "{:.5} MHz {} {}", freq / 1e6, d.from, d.summary);
+                        sh.radio.digital.push_front((chrono::Local::now().format("%H:%M:%S").to_string(), d.proto.to_string(), format!("{} {}", d.from, d.summary)));
+                        sh.radio.digital_at = Some(Instant::now());
+                    }
+                    sh.radio.digital.truncate(60);
+                }
+                af2.iter_mut().for_each(|v| *v *= 0.6);
+            }
+            Demod::Am => {
+                chain.stage2.process(&mid, &mut ch);
+                sig = dsp::power_db(&ch);
+                af2.clear();
+                af2.extend(ch.iter().map(|c| c.norm()));
+                let mean = af2.iter().sum::<f32>() / af2.len().max(1) as f32;
+                chain.am_agc += (mean - chain.am_agc) * 0.2;
+                chain.dc.process(&mut af2);
+                let g = 0.5 / chain.am_agc.max(1e-4);
+                af2.iter_mut().for_each(|v| *v *= g);
+            }
+        }
+        // while scanning, the squelch is at least 8 dB above the learned noise floor
+        let floor = if floor_hist.len() >= 8 {
+            let mut v: Vec<f32> = floor_hist.iter().copied().collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            Some(v[v.len() / 4])
+        } else { None };
+        let thresh = match (&scan, floor) { (Some(_), Some(f)) => squelch.max(f + 8.0), _ => squelch };
+        let open = sig > thresh;
+        let level = (af2.iter().map(|v| v * v).sum::<f32>() / af2.len().max(1) as f32).sqrt();
+        if let Some(a) = &audio {
+            if open {
+                let out: Vec<f32> = af2.iter().map(|v| (v * volume).clamp(-1.0, 1.0)).collect();
+                a.push(&out);
+            } else {
+                a.push(&vec![0.0; af2.len()]);
+            }
+        }
+        if let Some((w, _, n)) = wav.as_mut() {
+            // what you hear (silence while the squelch is closed), before the volume control
+            for v in &af2 {
+                let x = if open { (v.clamp(-1.0, 1.0) * 32000.0) as i16 } else { 0 };
+                let _ = w.write_sample(x);
+            }
+            *n += af2.len() as u64;
+        }
+        // scanner logic
+        // a channel that never goes quiet (data beacon, interference) must not hold the scanner forever
+        let digital_now = kind.as_ref().map(|k| k.1).unwrap_or(false)
+            || ctx.shared.lock().radio.digital_at.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false);
+        if open && digital_now && paused.is_none() && scan.as_ref().map(|s| s.voice_only).unwrap_or(false) && !force_hop {
+            crate::info!("radio", "{:.4} MHz is digital ({}) — skipped (voice only)", freq / 1e6, kind.as_ref().map(|k| k.0.as_str()).unwrap_or("decoded data"));
+            force_hop = true;
+        }
+        let stuck = scan.is_some() && paused.is_none() && opened_at.map(|t| t.elapsed() > Duration::from_secs(20)).unwrap_or(false);
+        if open && !force_hop && !stuck {
+            status = format!("STOPPED: activity on {:.4} MHz (resumes 1.5 s after it ends)", freq / 1e6);
+            if opened_at.is_none() {
+                opened_at = Some(Instant::now());
+                if scan.is_some() {
+                    crate::data!("scan", "HIT {:.4} MHz {:.1} dB", freq / 1e6, sig);
+                    let mut s = ctx.shared.lock();
+                    s.radio.hits.push_front((chrono::Local::now().format("%H:%M:%S").to_string(), freq, sig));
+                    let k = format!("{} transmission (scanner)", chain.demod.name());
+                    s.discoveries.record(freq, 12_500.0, sig, sig - thresh + 8.0, "scanner", &k);
+                    s.radio.hits.truncate(100);
+                }
+            }
+            closed_since = Instant::now();
+        } else {
+            opened_at = None;
+            if let (Some(sc), None) = (&scan, paused) {
+                if !force_hop && !stuck && closed_since.elapsed() < Duration::from_millis(1500) && closed_since.elapsed() > Duration::from_millis(60) {
+                    status = format!("waiting on {:.4} MHz in case they reply…", freq / 1e6);
+                }
+                // hang 1.5 s after activity, otherwise hop every ~100 ms
+                if force_hop || stuck || closed_since.elapsed() > Duration::from_millis(1500) || closed_since.elapsed() < Duration::from_millis(60) {
+                    force_hop = false;
+                    status = "SCANNING: stepping through channels, stops when someone transmits".into();
+                    floor_hist.push_back(sig);
+                    if floor_hist.len() > 200 { floor_hist.pop_front(); }
+                    {
+                        let mut sh = ctx.shared.lock();
+                        let i = ((freq - sc.start_hz) / sc.step_hz).round();
+                        // keep recent activity visible: decay 3 dB per pass instead of overwriting
+                        if i >= 0.0 { if let Some(v) = sh.radio.scan_levels.get_mut(i as usize) { *v = if v.is_finite() { (*v - 3.0).max(sig) } else { sig }; } }
+                    }
+                    let mut nf = freq;
+                    for _ in 0..100_000 {
+                        nf += sc.step_hz;
+                        if nf > sc.end_hz + 1.0 { nf = sc.start_hz; }
+                        if !lockouts.iter().any(|f| (f - nf).abs() < sc.step_hz / 2.0) { break; }
+                    }
+                    opened_at = None;
+                    freq = nf;
+                    src.set_center((freq - OFFSET) as u32)?;
+                    settle = 3; // ~150 ms: drop samples still in flight from the previous channel
+                    closed_since = Instant::now() - Duration::from_secs(10);
+                    ctx.update_active(|a| a.center_hz = nf);
+                }
+            }
+        }
+        let mut s = ctx.shared.lock();
+        if chain.demod == Demod::Wfm {
+            if rds.info.groups > 0 { s.radio.rds = Some(rds.info.clone()); }
+            s.radio.stereo = rds.stereo;
+            if let Some(n) = rds.info.label() { s.learn_station(freq, &n, &ctx.cfg.data_dir); }
+        } else {
+            s.radio.rds = None;
+            s.radio.stereo = false;
+        }
+        s.radio.recording = wav.as_ref().map(|(_, p, n)| (p.clone(), *n as f32 / AUDIO_RATE as f32));
+        s.radio.scan_paused = paused;
+        s.radio.signal_kind = kind.as_ref().map(|k| k.0.clone());
+        s.radio.scan_status = match (scan.is_some(), paused) {
+            (true, Some(p)) => format!("PAUSED — you tuned by hand; RESUME continues from {:.4} MHz", p / 1e6),
+            (true, None) => status.clone(),
+            _ => String::new(),
+        };
+        s.radio.scan_threshold = thresh;
+        s.radio.lockouts = lockouts.clone();
+        s.radio.freq_hz = freq;
+        s.radio.ctcss = if chain.demod == Demod::Nfm { tone } else { None };
+        if let (true, Some(sc)) = (open, &scan) {
+            let i = ((freq - sc.start_hz) / sc.step_hz).round();
+            if i >= 0.0 { if let Some(v) = s.radio.scan_levels.get_mut(i as usize) { *v = sig; } }
+        }
+        s.radio.signal_db = sig;
+        s.radio.squelch_open = open;
+        s.radio.audio_level = level;
+    }
+    if let Some((w, p, n)) = wav.take() {
+        let _ = w.finalize();
+        crate::okay!("radio", "recording saved: {} ({:.0} s)", p.display(), n as f64 / AUDIO_RATE as f64);
+    }
+    ctx.shared.lock().radio.recording = None;
+    Ok(())
+}
