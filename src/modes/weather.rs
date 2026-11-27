@@ -178,12 +178,14 @@ pub fn spawn_satdump(cfg: &crate::config::Config, shared: &std::sync::Arc<parkin
         // (it exits 0 even when the pipeline fails, so the exit code alone means nothing)
         let log_path = out.join("satdump.log");
         let errors = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        // best "Peak SNR" SatDump's demodulator reported; ~0 dB means the recording holds only noise
+        let peak_snr = std::sync::Arc::new(parking_lot::Mutex::new(None::<f32>));
         match res {
             Ok(mut ch) => {
                 let log = std::sync::Arc::new(parking_lot::Mutex::new(std::fs::File::create(&log_path).ok()));
                 let mut readers = vec![];
                 for stream in [ch.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), ch.stderr.take().map(|e| Box::new(e) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
-                    let (log, errors) = (log.clone(), errors.clone());
+                    let (log, errors, peak_snr) = (log.clone(), errors.clone(), peak_snr.clone());
                     readers.push(std::thread::spawn(move || {
                         for l in std::io::BufReader::new(stream).lines().map_while(Result::ok) {
                             let l = strip_ansi(&l);
@@ -191,7 +193,15 @@ pub fn spawn_satdump(cfg: &crate::config::Config, shared: &std::sync::Arc<parkin
                             if t.is_empty() { continue; }
                             if let Some(f) = log.lock().as_mut() { let _ = std::io::Write::write_all(f, format!("{t}\n").as_bytes()); }
                             let low = t.to_lowercase();
-                            if low.contains("(e)") || low.contains("(c)") || low.contains("error") || low.contains("critical") || low.contains("does not exist") || low.contains("could not") {
+                            if let Some(v) = parse_peak_snr(t) {
+                                let mut p = peak_snr.lock();
+                                if p.map_or(true, |o| v > o) { *p = Some(v); }
+                            }
+                            // SatDump refreshes TLEs from the internet first; failing that is harmless
+                            // and must not be reported as the reason a decode failed
+                            if low.contains("tle") {
+                                crate::debug!("satdump", "{t}");
+                            } else if low.contains("(e)") || low.contains("(c)") || low.contains("error") || low.contains("critical") || low.contains("does not exist") || low.contains("could not") {
                                 crate::warn!("satdump", "{t}");
                                 errors.lock().push(t.to_string());
                             } else if low.contains("progress") && !low.contains("100") {
@@ -213,7 +223,13 @@ pub fn spawn_satdump(cfg: &crate::config::Config, shared: &std::sync::Arc<parkin
         }
         let imgs = find_pngs(&out);
         if imgs.is_empty() {
-            let why = errors.lock().last().cloned().unwrap_or_else(|| "no error reported — usually no signal was found in the recording (pass too low, antenna indoors, or wrong frequency)".into());
+            let snr = *peak_snr.lock();
+            let why = match (errors.lock().last().cloned(), snr) {
+                (Some(e), _) => e,
+                (None, Some(v)) if v < 3.0 => format!("no Meteor signal in the recording (SatDump's peak SNR was {v:.1} dB; a decodable pass shows 5 dB or more). The software side is fine: check the antenna (outdoors, clear sky view), the cable, and use a fixed gain around 35-40 dB"),
+                (None, Some(v)) => format!("SatDump saw a signal (peak SNR {v:.1} dB) but could not lock onto frames. The signal was probably too weak or interrupted; a higher pass or a better antenna position should help"),
+                (None, None) => "no error reported. Usually no signal was found in the recording (pass too low, antenna indoors, or wrong frequency)".into(),
+            };
             crate::warn!("satdump", "no images from {}: {why}", file.file_name().unwrap_or_default().to_string_lossy());
         } else {
             crate::okay!("satdump", "{} image(s) produced", imgs.len());
@@ -225,6 +241,22 @@ pub fn spawn_satdump(cfg: &crate::config::Config, shared: &std::sync::Arc<parkin
         }
         s.weather.images_rev += 1;
     });
+}
+
+/// "(I) Progress 55.5%, SNR : 1.2dB, Peak SNR: 3.4dB" → 3.4
+fn parse_peak_snr(line: &str) -> Option<f32> {
+    let rest = &line[line.find("Peak SNR")? + "Peak SNR".len()..];
+    let num: String = rest.trim_start_matches([':', ' ']).chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+    num.parse().ok().filter(|v: &f32| v.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn peak_snr() {
+        assert_eq!(super::parse_peak_snr("[22:35:40 - 25/11/2026] (I) Progress 55.500000%, SNR : 0.000000dB, Peak SNR: 7.250000dB"), Some(7.25));
+        assert_eq!(super::parse_peak_snr("(I) Progress -nan%, Viterbi : NOSYNC BER : 0.408936, Deframer : NOSYNC"), None);
+    }
 }
 
 fn strip_ansi(s: &str) -> String {

@@ -24,7 +24,7 @@ impl AudioOut {
 
     /// `stereo`: push interleaved L,R pairs. `max_ms`: queue length before old audio is dropped.
     pub fn open(stereo: bool, max_ms: u32) -> anyhow::Result<Self> {
-        let buf = Arc::new(Mutex::new(VecDeque::with_capacity(AUDIO_RATE as usize * 2)));
+        let buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(AUDIO_RATE as usize * 2)));
         let max = (AUDIO_RATE * max_ms / 1000) as usize * if stereo { 2 } else { 1 };
         #[cfg(feature = "audio")]
         {

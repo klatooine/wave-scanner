@@ -1,5 +1,6 @@
 //! Analog radio receiver: WFM (broadcast), NFM (PMR446, marine, ham), AM (airband) with
 //! squelch, audio output and a squelch-driven frequency scanner.
+use super::scanplan::{self, ChannelMeter, TxRecorder, Window};
 use super::{Cmd, Ctx, Demod, ScanCfg};
 use crate::audio::{AudioOut, AUDIO_RATE};
 use crate::dsp::{self, Decim, DecimReal, DcBlock, Deemph, FmDemod, Nco, Spectrum};
@@ -13,6 +14,10 @@ const OFFSET: f64 = 250_000.0;
 const STAGE1: usize = 4; // → 288 kHz
 const STAGE2: usize = 6; // → 48 kHz
 const MID: f32 = (RATE as usize / STAGE1) as f32;
+/// fast scan: channels up to this far from the hardware centre are measured in one go
+const SCAN_HALF: f64 = 420_000.0;
+/// …but not closer than this (the RTL-SDR's DC spike)
+const SCAN_DC_GAP: f64 = 15_000.0;
 
 #[derive(Clone, Debug)]
 pub struct Params {
@@ -33,9 +38,36 @@ struct Chain {
     am_agc: f32,
 }
 
+/// one-sided channel filter width
+fn channel_bw(d: Demod) -> f32 {
+    // AM ±4 kHz: voice is ±3 kHz, and 8.33 kHz airband neighbours must stay out
+    match d { Demod::Nfm => 6_500.0, Demod::Am => 4_000.0, Demod::Wfm => 100_000.0 }
+}
+
+/// Fast scanner state: the scan range split into ~1 MHz hardware windows.
+struct Fast {
+    chans: Vec<f64>,
+    wins: Vec<Window>,
+    win: usize,
+    /// active channels found by the last measurement of this window, strongest first
+    cands: std::collections::VecDeque<usize>,
+    measure: bool,
+    remeasures: u32,
+    visits: usize,
+    step: f64,
+}
+
+impl Fast {
+    fn new(sc: &ScanCfg) -> Self {
+        let chans = scanplan::channels(sc.start_hz, sc.end_hz, sc.step_hz);
+        let wins = scanplan::plan(&chans, SCAN_HALF, SCAN_DC_GAP);
+        Self { chans, wins, win: 0, cands: Default::default(), measure: true, remeasures: 0, visits: 0, step: scanplan::norm_step(sc.step_hz) }
+    }
+}
+
 impl Chain {
     fn new(d: Demod) -> Self {
-        let ch_bw = match d { Demod::Nfm => 6_500.0, Demod::Am => 5_000.0, Demod::Wfm => 100_000.0 };
+        let ch_bw = channel_bw(d);
         Self {
             demod: d,
             stage2: Decim::new(STAGE2, ch_bw / MID, 127),
@@ -63,7 +95,8 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
             None
         }
     };
-    let mut nco = Nco::new(-OFFSET, RATE as f64);
+    let mut center = (freq - OFFSET).round();
+    let mut nco = Nco::new(center - freq, RATE as f64);
     let mut stage1 = Decim::new(STAGE1, 120_000.0 / RATE as f32, 63);
     let mut chain = Chain::new(p.demod);
     let mut squelch = p.squelch_db;
@@ -94,13 +127,23 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
     let mut kind: Option<(String, bool)> = None; // (description, digital)
     let mut probe_at: Option<Instant> = None;
     let mut status = String::new();
+    let meter = ChannelMeter::new(4096);
+    let mut fast: Option<Fast> = None;
+    let mut goto_window: Option<usize> = p.scan.as_ref().map(|_| 0);
+    let mut tx_seen = false;
+    // channels that held the scanner for 20 s (carriers, beacons): skipped for a minute
+    let mut snoozed: Vec<(f64, Instant)> = vec![];
+    let mut raw: Vec<num_complex::Complex32> = vec![];
+    let mut txrec = TxRecorder::new(ctx.cfg.subdir("radio").join("transmissions"), AUDIO_RATE);
+    let mut auto_rec = ctx.shared.lock().radio.auto_record;
     let mut wav: Option<(hound::WavWriter<std::io::BufWriter<std::fs::File>>, std::path::PathBuf, u64)> = None;
     let set_scan = |s: &mut crate::state::Shared, sc: &Option<ScanCfg>| {
-        s.radio.scan_range = sc.as_ref().map(|c| (c.start_hz, c.end_hz, c.step_hz));
-        let n = sc.as_ref().map(|c| (((c.end_hz - c.start_hz) / c.step_hz).floor() as usize + 1).min(8000)).unwrap_or(0);
+        s.radio.scan_range = sc.as_ref().map(|c| (c.start_hz, c.end_hz, scanplan::norm_step(c.step_hz)));
+        let n = sc.as_ref().map(|c| scanplan::channels(c.start_hz, c.end_hz, c.step_hz).len()).unwrap_or(0);
         s.radio.scan_levels = vec![f32::NAN; n];
     };
     set_scan(&mut ctx.shared.lock(), &scan);
+    if let Some(sc) = &scan { fast = Some(Fast::new(sc)); }
     {
         let mut s = ctx.shared.lock();
         if chain.demod == Demod::Wfm {
@@ -114,6 +157,17 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
         s.radio.freq_hz = freq;
         s.radio.audio_ok = audio.is_some();
         s.radio.scanning = scan.is_some();
+    }
+    // forget everything learned about the previous channel
+    macro_rules! reset_channel {
+        () => {{
+            ctcss.reset();
+            probe = Default::default();
+            kind = None;
+            probe_at = None;
+            tone = None;
+            tx_seen = false;
+        }};
     }
     while !ctx.stopped() {
         let mut retune = None;
@@ -166,8 +220,10 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
                 Cmd::Scan(s) => {
                     if let Some(sc) = &s {
                         crate::info!("radio", "scanning {:.4}–{:.4} MHz step {:.1} kHz", sc.start_hz / 1e6, sc.end_hz / 1e6, sc.step_hz / 1e3);
-                        retune = Some(sc.start_hz);
+                        fast = Some(Fast::new(sc));
+                        goto_window = Some(0);
                     } else {
+                        fast = None;
                         crate::info!("radio", "scan stopped at {:.4} MHz", freq / 1e6);
                     }
                     {
@@ -181,19 +237,50 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
                 _ => {}
             }
         }
+        // fast scan: move the hardware to a new window and measure it
+        if let (Some(w), Some(fs)) = (goto_window.take(), fast.as_mut()) {
+            if paused.is_none() && retune.is_none() && !fs.wins.is_empty() {
+                if let Some(sv) = txrec.finish() { report_saved(&ctx, &sv); }
+                fs.win = w % fs.wins.len();
+                fs.cands.clear();
+                fs.measure = true;
+                fs.remeasures = 0;
+                fs.visits += 1;
+                let win = &fs.wins[fs.win];
+                let c = win.center;
+                // park on a different channel of the window each visit (never a locked-out one), so
+                // the display shows the scan moving even when one window covers the whole range
+                let n = win.chans.len();
+                let free = (0..n).map(|k| win.chans[(fs.visits + k) % n]).find(|&i| !lockouts.iter().any(|f| (f - fs.chans[i]).abs() < fs.step / 2.0));
+                freq = fs.chans[free.unwrap_or(win.chans[0])];
+                let moved = (c - center).abs() > 0.5;
+                if moved { src.set_center(c as u32)?; center = c; }
+                nco = Nco::new(center - freq, RATE as f64);
+                // ~150 ms after a hardware hop: drop samples still in flight from the previous window
+                settle = if moved { 3 } else { 0 };
+                reset_channel!();
+                opened_at = None;
+                closed_since = Instant::now() - Duration::from_secs(10);
+                ctx.update_active(|a| a.center_hz = freq);
+                let mut sh = ctx.shared.lock();
+                sh.radio.freq_hz = freq;
+                sh.radio.squelch_open = false;
+                sh.radio.scan_status = "SCANNING: checking ~1 MHz of channels at a time, stops when someone transmits".into();
+            }
+        }
         if let Some(f) = retune {
-            ctcss.reset();
-            probe = Default::default();
-            kind = None;
-            probe_at = None;
-            tone = None;
+            reset_channel!();
             freq = f;
-            src.set_center((freq - OFFSET) as u32)?;
+            center = (freq - OFFSET).round();
+            src.set_center(center as u32)?;
+            nco = Nco::new(center - freq, RATE as f64);
             settle = 2;
             ctx.update_active(|a| a.center_hz = f);
             ctx.shared.lock().radio.freq_hz = f;
         }
         src.read(&mut iq, chunk)?;
+        let measuring = settle == 0 && paused.is_none() && fast.as_ref().map(|f| f.measure).unwrap_or(false);
+        if measuring { raw.clear(); raw.extend_from_slice(&iq); }
         nco.mix(&mut iq);
         stage1.process(&iq, &mut mid);
         spec.feed(&mid);
@@ -203,6 +290,49 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
         if settle > 0 {
             settle -= 1;
             continue;
+        }
+        if measuring {
+            // one FFT over the whole window: level of every channel in it, then jump to the active ones
+            let fs = fast.as_mut().unwrap();
+            fs.measure = false;
+            let win = &fs.wins[fs.win];
+            let freqs: Vec<f64> = win.chans.iter().map(|&i| fs.chans[i]).collect();
+            let half_bw = (channel_bw(chain.demod) as f64).min(fs.step * 0.45);
+            let lv = meter.measure(&raw, RATE as f64, center, &freqs, half_bw);
+            let noise = scanplan::median(&lv);
+            if noise.is_finite() {
+                floor_hist.push_back(noise);
+                if floor_hist.len() > 200 { floor_hist.pop_front(); }
+            }
+            snoozed.retain(|(_, t)| t.elapsed() < Duration::from_secs(60));
+            let near = |a: f64, b: f64| (a - b).abs() < fs.step / 2.0;
+            let mut c: Vec<(usize, f32)> = win.chans.iter().copied().zip(lv.iter().copied())
+                .filter(|(i, p)| *p > noise + 6.0 && *p > squelch - 3.0
+                    && !lockouts.iter().any(|f| near(*f, fs.chans[*i]))
+                    && !snoozed.iter().any(|(f, _)| near(*f, fs.chans[*i])))
+                .collect();
+            c.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            {
+                let mut sh = ctx.shared.lock();
+                for (&i, &p) in win.chans.iter().zip(&lv) {
+                    // keep recent activity visible: decay 3 dB per pass instead of overwriting
+                    if let Some(v) = sh.radio.scan_levels.get_mut(i) { *v = if v.is_finite() { (*v - 3.0).max(p) } else { p }; }
+                }
+            }
+            fs.cands = c.into_iter().map(|x| x.0).collect();
+            match fs.cands.pop_front() {
+                Some(i) => {
+                    freq = fs.chans[i];
+                    nco = Nco::new(center - freq, RATE as f64);
+                    reset_channel!();
+                    opened_at = None;
+                    closed_since = Instant::now() - Duration::from_secs(10);
+                    ctx.update_active(|a| a.center_hz = freq);
+                }
+                None => goto_window = Some(fs.win + 1),
+            }
+            status = "SCANNING: checking ~1 MHz of channels at a time, stops when someone transmits".into();
+            continue; // this block was mixed for the previous channel
         }
         // demodulate
         let sig;
@@ -305,6 +435,14 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
             }
             *n += af2.len() as u64;
         }
+        // auto-record: every transmission to its own audio + IQ file
+        let saved = if auto_rec {
+            let chan_iq = if chain.demod == Demod::Wfm { None } else { Some(&ch[..]) };
+            txrec.push(Instant::now(), open, freq, chain.demod.name(), &af2, chan_iq)
+        } else {
+            txrec.finish()
+        };
+        if let Some(sv) = saved { report_saved(&ctx, &sv); }
         // scanner logic
         // a channel that never goes quiet (data beacon, interference) must not hold the scanner forever
         let digital_now = kind.as_ref().map(|k| k.1).unwrap_or(false)
@@ -314,6 +452,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
             force_hop = true;
         }
         let stuck = scan.is_some() && paused.is_none() && opened_at.map(|t| t.elapsed() > Duration::from_secs(20)).unwrap_or(false);
+        if open { tx_seen = true; }
         if open && !force_hop && !stuck {
             status = format!("STOPPED: activity on {:.4} MHz (resumes 1.5 s after it ends)", freq / 1e6);
             if opened_at.is_none() {
@@ -336,28 +475,38 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
                 }
                 // hang 1.5 s after activity, otherwise hop every ~100 ms
                 if force_hop || stuck || closed_since.elapsed() > Duration::from_millis(1500) || closed_since.elapsed() < Duration::from_millis(60) {
+                    let natural = !force_hop && !stuck && tx_seen;
+                    if stuck {
+                        crate::info!("radio", "{:.4} MHz has been on for 20 s (carrier or beacon?) — skipped for a minute", freq / 1e6);
+                        snoozed.push((freq, Instant::now()));
+                    }
                     force_hop = false;
-                    status = "SCANNING: stepping through channels, stops when someone transmits".into();
+                    status = "SCANNING: checking ~1 MHz of channels at a time, stops when someone transmits".into();
                     floor_hist.push_back(sig);
                     if floor_hist.len() > 200 { floor_hist.pop_front(); }
                     {
                         let mut sh = ctx.shared.lock();
-                        let i = ((freq - sc.start_hz) / sc.step_hz).round();
-                        // keep recent activity visible: decay 3 dB per pass instead of overwriting
+                        let i = ((freq - sc.start_hz) / scanplan::norm_step(sc.step_hz)).round();
                         if i >= 0.0 { if let Some(v) = sh.radio.scan_levels.get_mut(i as usize) { *v = if v.is_finite() { (*v - 3.0).max(sig) } else { sig }; } }
                     }
-                    let mut nf = freq;
-                    for _ in 0..100_000 {
-                        nf += sc.step_hz;
-                        if nf > sc.end_hz + 1.0 { nf = sc.start_hz; }
-                        if !lockouts.iter().any(|f| (f - nf).abs() < sc.step_hz / 2.0) { break; }
-                    }
                     opened_at = None;
-                    freq = nf;
-                    src.set_center((freq - OFFSET) as u32)?;
-                    settle = 3; // ~150 ms: drop samples still in flight from the previous channel
-                    closed_since = Instant::now() - Duration::from_secs(10);
-                    ctx.update_active(|a| a.center_hz = nf);
+                    if let Some(fs) = fast.as_mut() {
+                        if natural && fs.remeasures < 3 {
+                            // a transmission just ended: look at this window again before moving on
+                            fs.remeasures += 1;
+                            fs.cands.clear();
+                            fs.measure = true;
+                            tx_seen = false;
+                        } else if let Some(i) = fs.cands.pop_front() {
+                            freq = fs.chans[i];
+                            nco = Nco::new(center - freq, RATE as f64);
+                            reset_channel!();
+                            closed_since = Instant::now() - Duration::from_secs(10);
+                            ctx.update_active(|a| a.center_hz = freq);
+                        } else {
+                            goto_window = Some(fs.win + 1);
+                        }
+                    }
                 }
             }
         }
@@ -370,6 +519,8 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
             s.radio.rds = None;
             s.radio.stereo = false;
         }
+        auto_rec = s.radio.auto_record;
+        s.radio.tx_recording = txrec.active().map(|(p, t)| (p.clone(), t));
         s.radio.recording = wav.as_ref().map(|(_, p, n)| (p.clone(), *n as f32 / AUDIO_RATE as f32));
         s.radio.scan_paused = paused;
         s.radio.signal_kind = kind.as_ref().map(|k| k.0.clone());
@@ -394,8 +545,20 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
         let _ = w.finalize();
         crate::okay!("radio", "recording saved: {} ({:.0} s)", p.display(), n as f64 / AUDIO_RATE as f64);
     }
-    ctx.shared.lock().radio.recording = None;
+    if let Some(sv) = txrec.finish() { report_saved(&ctx, &sv); }
+    {
+        let mut s = ctx.shared.lock();
+        s.radio.recording = None;
+        s.radio.tx_recording = None;
+    }
     Ok(())
+}
+
+fn report_saved(ctx: &Ctx, sv: &scanplan::Saved) {
+    crate::okay!("radio", "transmission {:.4} MHz saved ({:.1} s): {}", sv.freq / 1e6, sv.secs, sv.audio.display());
+    let mut s = ctx.shared.lock();
+    s.radio.tx_saved.push_front((chrono::Local::now().format("%H:%M:%S").to_string(), sv.freq, sv.secs, sv.audio.clone()));
+    s.radio.tx_saved.truncate(200);
 }
 
 #[cfg(test)]
@@ -449,12 +612,10 @@ mod tests {
         assert!((s.radio.freq_hz - PMR1).abs() > 1.0);
     }
 
-    /// KNOWN BUG (found by this test, not fixed yet): with the squelch below the noise, the
-    /// scanner treats noise as activity on the first channel and sits there until the 20 s
-    /// release. The noise floor is only learned when it hops, and on each new channel it opens
-    /// on noise again, so it needs about 8 × 20 s before the learned floor takes over.
+    /// With the squelch below the noise the scanner used to treat noise as activity and sit on
+    /// every channel until the 20 s release. The fast scan measures the noise of the whole
+    /// window first, so it never opens on plain noise.
     #[test]
-    #[ignore = "known bug: squelch below noise stalls the scanner ~20 s per channel"]
     fn squelch_below_noise_does_not_stall_the_scanner() {
         let mut h = Harness::start("radio-low-sq", |_| {}, |ctx| run(ctx, pmr_scan(-100.0)));
         // the scan starts on the busy channel; after its burst it must move on within a few seconds
@@ -468,4 +629,47 @@ mod tests {
         assert!(seen.len() >= 4, "only visited {} channels in 12 s: {seen:?}", seen.len());
         assert!(h.shared.lock().radio.scan_threshold > -100.0, "noise floor never learned");
     }
+    /// Scanning most of the airband (1,800 channels at 8.33 kHz) must find the simulated
+    /// controller at 124.8 within one or two passes; one channel at a time a pass took ~7 min.
+    /// The range leaves out the simulator's 119.35 (talks non-stop) and 121.5 (bare carrier).
+    #[test]
+    fn fast_scan_covers_the_airband_in_seconds() {
+        let p = Params {
+            freq_hz: 122e6,
+            demod: Demod::Am,
+            squelch_db: -60.0,
+            volume: 0.0,
+            scan: Some(ScanCfg { start_hz: 122e6, end_hz: 137e6, step_hz: 8.33e3, voice_only: false }),
+        };
+        let mut h = Harness::start("radio-air", |_| {}, move |ctx| run(ctx, p));
+        let t0 = std::time::Instant::now();
+        let ok = h.wait_for(45, |s| s.radio.hits.iter().any(|(_, f, _)| (f - 124.8e6).abs() < 1.0));
+        let took = t0.elapsed();
+        let hits: Vec<String> = h.shared.lock().radio.hits.iter().map(|h| format!("{:.4}", h.1 / 1e6)).collect();
+        h.finish().unwrap();
+        assert!(ok, "124.8 not found in {took:?}; hits {hits:?}");
+        // every stop is on the 8.33 kHz grid (a typed 8.33 used to drift 7 kHz over the band)
+        let s = h.shared.lock();
+        for (_, f, _) in &s.radio.hits {
+            let k = (f - 122e6) / (25e3 / 3.0);
+            assert!((k - k.round()).abs() < 1e-3, "{f} off the grid");
+        }
+    }
+
+    /// Auto-record saves each walkie-talkie transmission as audio + 48 kHz IQ.
+    #[test]
+    fn auto_record_saves_each_transmission() {
+        let mut h = Harness::start("radio-rec", |s| s.radio.auto_record = true, |ctx| run(ctx, pmr_scan(SQUELCH)));
+        assert!(h.wait_for(30, |s| !s.radio.tx_saved.is_empty()), "nothing saved");
+        let (_, f, secs, path) = h.shared.lock().radio.tx_saved[0].clone();
+        h.finish().unwrap();
+        assert!((f - PMR1).abs() < 1.0 && secs > 0.4, "{f} {secs}");
+        let a = hound::WavReader::open(&path).unwrap();
+        assert_eq!((a.spec().channels, a.spec().sample_rate), (1, 48_000));
+        let iq = path.with_file_name(path.file_stem().unwrap().to_string_lossy().to_string() + "_iq48k.wav");
+        let b = hound::WavReader::open(&iq).unwrap();
+        assert_eq!(b.spec().channels, 2);
+        assert!(path.starts_with(h.dir.join("radio").join("transmissions")));
+    }
 }
+

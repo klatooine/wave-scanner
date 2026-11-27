@@ -1,5 +1,39 @@
 # wave-scanner — changes
 
+## 27 Nov, night: hearing walkie-talkies and planes
+
+- **Why you heard nobody:** the scanner tuned one channel at a time, about 4 per second. The
+  airband has 760 channels (2,280 at 8.33 kHz), so one pass took 3 to 7 minutes, while a pilot
+  talks for 3 to 5 seconds. It almost always arrived too late. It also stepped every 25 kHz,
+  and in Spain most controllers are now on 8.33 kHz channels in between.
+- **Fast scanner.** The dongle sees about 1 MHz at once, so the scanner now measures every
+  channel in that block in one go and jumps straight to the active ones. On the simulator the
+  whole airband at 8.33 kHz takes about 7 s per pass; PMR446 (16 channels) is checked 20 times
+  a second. The level bars fill in for the whole block at once.
+- **Squelch below the noise no longer stalls the scanner** (found by the new tests): it only
+  stops on channels that stand out from the noise of the block it just measured.
+- A channel that stays on for 20 s (a carrier or beacon) is skipped for a minute, instead of
+  stopping the scan again on every pass.
+- **Airband** range is now 8.33 kHz steps (it also covers the old 25 kHz channels). A typed
+  "8.33" no longer drifts 7 kHz off by the end of the band. The AM filter is narrower (±4 kHz)
+  so neighbouring 8.33 kHz channels don't bleed in.
+- **New range: military air**, 225 to 400 MHz UHF AM. Military aircraft often talk in the
+  clear there. Military ground radio is encrypted.
+- **auto-record** (checkbox in SCANNER): every transmission gets its own files in
+  `~/wave-scanner-data/radio/transmissions/<date>/`:
+  - `HHMMSS_<freq>MHz_<mode>.wav`: what you hear, 48 kHz mono.
+  - `..._iq48k.wav`: the channel's raw IQ (48 kHz stereo, I = left, Q = right), to replay or
+    decode later. For NFM the audio WAV is the raw FM discriminator output, which is what
+    digital-voice decoders such as dsd-fme expect (unencrypted DMR/dPMR/NXDN).
+  - Blips under 0.4 s are deleted. It works while scanning or just listening.
+- Not possible, and not added: police, Guardia Civil and emergency services use SIRDEE
+  (TETRA, 380 to 400 MHz), which is encrypted.
+
+### To do
+- Rebuild, put the antenna by a window (or outside), RADIO → SCANNER → **airband** → tick
+  **auto-record** → » SCAN. Set the squelch with "just above noise" first.
+- PMR446 only reaches 1 to 3 km, so you'll hear it only when someone nearby uses one.
+
 ## 25 Nov, later: DISCOVER and saved findings
 
 - **SPECTRUM now has two tabs: LIVE (as before) and DISCOVER.**

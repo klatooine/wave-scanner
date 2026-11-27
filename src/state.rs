@@ -157,6 +157,12 @@ pub struct RadioState {
     pub scan_paused: Option<f64>,
     /// what the current transmission looks like (blind analysis): "analog FM (voice?)", "4-FSK …"
     pub signal_kind: Option<String>,
+    /// save every transmission to its own file (set by the UI, read by the worker)
+    pub auto_record: bool,
+    /// transmission being auto-recorded now: (file, seconds)
+    pub tx_recording: Option<(std::path::PathBuf, f32)>,
+    /// auto-recorded transmissions, newest first: (time, freq, seconds, audio file)
+    pub tx_saved: VecDeque<(String, f64, f32, std::path::PathBuf)>,
 }
 
 #[derive(Clone, Debug)]

@@ -166,7 +166,8 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("ranges:").color(GREEN_DIM));
                 for (n, a, b, s, d, tip) in [
-                    ("airband", 118.0, 137.0, 25.0, Demod::Am, "aircraft and control towers (AM)"),
+                    ("airband", 118.0, 137.0, 25.0 / 3.0, Demod::Am, "aircraft and control towers (AM, 8.33 kHz channels: covers the old 25 kHz ones too)"),
+                    ("military air", 225.0, 400.0, 25.0, Demod::Am, "military aircraft, UHF AM (often in the clear; military ground radio is encrypted)"),
                     ("PMR446", 446.00625, 446.19375, 12.5, Demod::Nfm, "licence-free walkie-talkies, 16 channels"),
                     ("marine", 156.0, 162.025, 25.0, Demod::Nfm, "ships and ports (rare inland)"),
                     ("2 m ham voice", 144.5, 146.0, 12.5, Demod::Nfm, "amateur radio 2 m FM: simplex 145.200–145.5875, calling 145.500, repeaters 145.600–145.7875"),
@@ -179,6 +180,10 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
                         if n.contains("ham") || n.contains("repeaters") { app.radio.voice_only = true; }
                     }
                 }
+                let mut auto_rec = app.engine.shared.lock().radio.auto_record;
+                if ui.checkbox(&mut auto_rec, "auto-record").on_hover_text(format!("save every transmission to its own file: audio WAV + channel IQ (48 kHz stereo WAV, for decoding later) in {}/radio/transmissions. Works while scanning or listening.", app.engine.cfg.data_dir.display())).changed() {
+                    app.engine.shared.lock().radio.auto_record = auto_rec;
+                }
                 ui.checkbox(&mut app.radio.voice_only, "voice only").on_hover_text("stop only on analog voice: channels that analyse as digital (DMR, dPMR, data bursts) are skipped automatically. Applies when the scan starts.");
                 let txt = if running && scanning { "■ STOP SCAN" } else { "» SCAN" };
                 if ui.button(RichText::new(txt).color(CYAN)).clicked() {
@@ -188,7 +193,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             if !(running && scanning) {
-                note(ui, "How it works: pick a range (or type from/to/step), press » SCAN. It tunes channel after channel (~5 per second) \
+                note(ui, "How it works: pick a range (or type from/to/step), press » SCAN. It checks about 1 MHz of channels at once (the whole airband in a few seconds) \
 and STOPS by itself on any channel where someone transmits, so you hear them. When they stop talking it waits 1.5 s for a reply, then continues. \
 It loops until you press STOP SCAN. Everything it found is listed under ACTIVITY FOUND.");
             }
@@ -216,6 +221,15 @@ It loops until you press STOP SCAN. Everything it found is listed under ACTIVITY
                     app.engine.send(Cmd::Tune(f));
                 }
                 note(ui, "bars = signal level on each channel as the scanner passed it (amber = above squelch). Click a bar to tune there.");
+            }
+            {
+                let (cur, saved) = { let s = app.engine.shared.lock(); (s.radio.tx_recording.clone(), s.radio.tx_saved.front().cloned().map(|x| (x, s.radio.tx_saved.len()))) };
+                if let Some((p, secs)) = &cur {
+                    ui.label(RichText::new(format!("● auto-recording {:.0} s  {}", secs, p.file_name().unwrap_or_default().to_string_lossy())).color(RED).size(11.5));
+                }
+                if let Some(((t, f, secs, p), n)) = saved {
+                    ui.label(RichText::new(format!("{n} transmissions saved · last {t} {:.4} MHz {secs:.0} s → {}", f / 1e6, p.display())).color(GREEN_DIM).size(11.0));
+                }
             }
             if !hits.is_empty() {
                 ui.label(RichText::new("ACTIVITY FOUND").color(GREEN_DIM).size(11.0));
