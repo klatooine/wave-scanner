@@ -214,7 +214,7 @@ flowchart LR
   D1 -->|WFM| RDS[RDS 57 kHz]
   DEM -->|NFM| CT[CTCSS, DMR, POCSAG]
 ```
-Mutes the speaker unless the signal is stronger than a threshold, so you don't listen to hiss. Set it a few dB above the noise.
+Mutes the speaker unless the signal is stronger than a threshold, so you don't listen to hiss. Set it a few dB above the noise. For AM and NFM the receiver also measures the noise on the channels next to yours and never lets the squelch sit less than 6 dB above it, so a squelch left too low (or a gain on Auto, which lifts the noise to about -30 dB in a channel) still keeps plain hiss muted. Prefer a fixed gain: Auto turns on the dongle's automatic gain, which raises the noise to a loud, fixed level.
 ## The scanner
 ```mermaid
 flowchart TD

@@ -118,6 +118,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
     let mut decoded = vec![];
     // scanner: noise floor learned from the channels it passes, so a too-low squelch can't stall it
     let mut floor_hist: std::collections::VecDeque<f32> = Default::default();
+    let mut manual_tick = 0u64;
     let mut lockouts: Vec<f64> = vec![];
     let mut force_hop = false;
     // manual tuning during a scan pauses it here; RESUME continues from this position
@@ -190,6 +191,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
                 Cmd::Gain(g) => src.set_gain(g)?,
                 Cmd::Demod(d) => {
                     chain = Chain::new(d);
+                    floor_hist.clear();
                     ctx.update_active(|a| a.detail = d.name().into());
                     crate::info!("radio", "demod → {}", d.name());
                 }
@@ -269,6 +271,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
             }
         }
         if let Some(f) = retune {
+            if fast.is_none() || paused.is_some() { if (f - freq).abs() > 1e6 { floor_hist.clear(); } }
             reset_channel!();
             freq = f;
             center = (freq - OFFSET).round();
@@ -281,6 +284,26 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
         src.read(&mut iq, chunk)?;
         let measuring = settle == 0 && paused.is_none() && fast.as_ref().map(|f| f.measure).unwrap_or(false);
         if measuring { raw.clear(); raw.extend_from_slice(&iq); }
+        // listening by hand: learn the noise from empty-looking channels next to this one,
+        // so the squelch can never sit below the noise (auto gain lifts it well above -45 dB)
+        let manual = fast.is_none() || paused.is_some();
+        if manual && settle == 0 && chain.demod != Demod::Wfm {
+            manual_tick += 1;
+            if manual_tick % 4 == 1 {
+                let bw = channel_bw(chain.demod) as f64;
+                let mut nb = vec![];
+                for k in 1..=6 { for sgn in [-1.0, 1.0] {
+                    let f = freq + sgn * k as f64 * 30_000.0;
+                    if (f - center).abs() > SCAN_DC_GAP && (f - center).abs() < SCAN_HALF { nb.push(f); }
+                } }
+                let lv = meter.measure(&iq, RATE as f64, center, &nb, bw);
+                let noise = scanplan::median(&lv);
+                if noise.is_finite() {
+                    floor_hist.push_back(noise);
+                    if floor_hist.len() > 40 { floor_hist.pop_front(); }
+                }
+            }
+        }
         nco.mix(&mut iq);
         stage1.process(&iq, &mut mid);
         spec.feed(&mid);
@@ -411,12 +434,17 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
             }
         }
         // while scanning, the squelch is at least 8 dB above the learned noise floor
-        let floor = if floor_hist.len() >= 8 {
+        let floor = if floor_hist.len() >= if fast.is_none() || paused.is_some() { 3 } else { 8 } {
             let mut v: Vec<f32> = floor_hist.iter().copied().collect();
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
             Some(v[v.len() / 4])
         } else { None };
-        let thresh = match (&scan, floor) { (Some(_), Some(f)) => squelch.max(f + 8.0), _ => squelch };
+        let thresh = match (&scan, floor) {
+            (Some(_), Some(f)) if paused.is_none() => squelch.max(f + 8.0),
+            // by hand (AM/NFM): never below noise + 6 dB, so hiss alone can't open it
+            (_, Some(f)) if chain.demod != Demod::Wfm => squelch.max(f + 6.0),
+            _ => squelch,
+        };
         let open = sig > thresh;
         let level = (af2.iter().map(|v| v * v).sum::<f32>() / af2.len().max(1) as f32).sqrt();
         if let Some(a) = &audio {
@@ -595,6 +623,23 @@ mod tests {
         for (_, f, _) in &hits { assert!((f - PMR1).abs() < 1.0, "stopped on {:.5} MHz", f / 1e6); }
         assert!(thresh >= SQUELCH, "threshold below the squelch: {thresh}");
         assert!(found, "hit not added to findings");
+    }
+
+    /// Listening by hand with the squelch far below the noise: the learned noise floor keeps it
+    /// shut on an empty channel, while a real transmission still opens it.
+    #[test]
+    fn manual_squelch_never_below_noise() {
+        let quiet = 446.15625e6;
+        let p = Params { freq_hz: quiet, demod: Demod::Nfm, squelch_db: -100.0, volume: 0.0, scan: None };
+        let mut h = Harness::start("radio-autosq", |_| {}, move |ctx| run(ctx, p));
+        assert!(h.wait_for(20, |s| s.radio.scan_threshold > -90.0 && s.radio.scan_threshold < -1.0), "noise floor never learned");
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut opened = 0;
+        for _ in 0..30 { if h.shared.lock().radio.squelch_open { opened += 1; } std::thread::sleep(Duration::from_millis(50)); }
+        assert!(opened <= 2, "squelch kept opening on an empty channel ({opened}/30)");
+        h.tx.send(Cmd::Tune(PMR1)).unwrap();
+        assert!(h.wait_for(30, |s| s.radio.squelch_open), "a real transmission no longer opens the squelch");
+        h.finish().unwrap();
     }
 
     /// Lock-out takes the channel out of the rotation for the rest of the scan.

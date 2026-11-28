@@ -132,6 +132,14 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
                 hint(ui, "Mutes audio unless the signal is stronger than this. Set it just above the noise so you only hear real transmissions.");
                 if ui.small_button("just above noise").clicked() { app.radio.squelch = sig + 3.0; app.engine.send(Cmd::Squelch(app.radio.squelch)); }
             });
+            // the squelch the receiver really uses: never below the measured noise + 6 dB (AM/NFM)
+            let thr = app.engine.shared.lock().radio.scan_threshold;
+            if running && !scanning && app.radio.demod != Demod::Wfm && thr > app.radio.squelch + 0.5 && thr < 0.0 {
+                note(ui, &format!("auto squelch: held at {thr:.0} dB (measured noise + 6 dB) so plain hiss stays muted; raise SQUELCH to be stricter"));
+            }
+            if app.engine.cfg.gain_db.is_none() {
+                ui.label(RichText::new("⚠ Gain is on Auto: the dongle's automatic gain lifts the noise to a loud, fixed level and buries weak voices. Use a fixed gain: about 40 dB for airband, walkie-talkies and ham, 0–10 dB for FM broadcast.").color(AMBER).size(12.0));
+            }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("VOLUME ").color(GREEN_DIM));
                 if ui.add(egui::Slider::new(&mut app.radio.volume, 0.0..=2.0)).changed() { app.engine.send(Cmd::Volume(app.radio.volume)); }
