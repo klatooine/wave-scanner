@@ -28,7 +28,20 @@ pub fn docs(app: &mut App, ui: &mut egui::Ui) {
             .open(open)
             .show(ui, |ui| {
                 ui.set_max_width(wrap);
+                let mut fence: Option<(&str, String)> = None;
                 for l in lines {
+                    // ```mermaid / ```bandmap blocks are drawn natively (see ui::diagram)
+                    if let Some((kind, src)) = fence.as_mut() {
+                        if l.trim() == "```" {
+                            if *kind == "bandmap" { crate::ui::diagram::bandmap(ui, src); } else { crate::ui::diagram::mermaid(ui, src); }
+                            fence = None;
+                        } else { src.push_str(l); src.push('\n'); }
+                        continue;
+                    }
+                    if let Some(k) = l.trim().strip_prefix("```") {
+                        fence = Some((if k.trim() == "bandmap" { "bandmap" } else { "mermaid" }, String::new()));
+                        continue;
+                    }
                     let matched = !filter.is_empty() && l.to_lowercase().contains(&filter);
                     if let Some(h) = l.strip_prefix("## ") {
                         ui.add_space(6.0);

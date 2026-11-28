@@ -9,6 +9,28 @@ Radio waves are electromagnetic waves, like light, only much longer. A transmitt
 - VHF (30–300 MHz): FM broadcast, airband, marine, 2 m ham, weather satellites. Travels roughly line-of-sight plus a bit.
 - UHF (300 MHz–3 GHz): TV, walkie-talkies (PMR446), 70 cm ham, ADS-B, mobile phones. Line-of-sight: hills and buildings block it, height helps a lot.
 - Your RTL-SDR covers roughly 0.5 MHz to 1.766 GHz.
+What lives where in the dongle's range (hover a band for its limits):
+```bandmap
+87.5 108 FM 0
+174 240 DAB 0
+470 694 DVB-T TV 0
+118 137 airband 1
+144 146 2 m 1
+156 162 marine 1
+430 440 70 cm 1
+446 446.2 PMR446 1
+380 400 TETRA 1
+131.4 131.9 ACARS 2
+144.7 144.9 APRS 2
+146 174 pagers / DMR 2
+433 434.8 ISM 433 2
+863 870 ISM 868 2
+1089 1091 ADS-B 2
+137 138 Meteor / NOAA 3
+145.8 146 ISS / amateur sats 3
+435 438 sat downlinks 3
+1525 1660 Inmarsat 3
+```
 ## Decibels (dB)
 Radio signals cover a huge range of strengths, so they are measured on a logarithmic scale. +3 dB = twice the power, +10 dB = 10×, +20 dB = 100×, +30 dB = 1000×. A signal "20 dB above the noise" is 100 times stronger than the background hiss. dBFS = dB relative to the loudest signal the receiver can digitise (0 dBFS = full scale, so normal values are negative).
 ## Line of sight and the radio horizon
@@ -59,6 +81,50 @@ One dongle = one tuner = one window of spectrum. ADS-B at 1090 MHz and Meteor at
 - Demodulators: AM, FM, QPSK (with timing and carrier recovery loops), FSK slicers.
 4. Decoders turn bits into messages: ADS-B, RDS, ACARS, AIS, APRS, POCSAG, DMR, DVB tables — each checks its own checksum (CRC) so garbage is rejected.
 5. The GUI (egui) reads a shared state 25 times a second and draws it.
+## Architecture
+Everything that touches the antenna goes through one worker thread at a time; the interface and the command line only read the shared state and send commands.
+```mermaid
+flowchart TD
+  ANT([Antenna]) --> DONGLE[RTL-SDR dongle<br>R820T + RTL2832U]
+  DONGLE -->|USB| RTLTCP{{rtl_tcp}}
+  DONGLE -->|USB, TV only| TVRTL[tv::rtl]
+  RTLTCP -->|u8 I/Q over TCP| SRC[sdr::IqSource]
+  SIM[sdr::sim<br>simulated RF] -.->|--sim| SRC
+  SRC --> WORKER[mode worker thread<br>modes::*]
+  TVRTL --> WORKER
+  ENGINE[engine::Engine<br>start, stop, tick] -->|one at a time| WORKER
+  WORKER --> DSP[dsp + decoders]
+  DSP --> SHARED[(Shared state)]
+  DSP --> FILES[(~/wave-scanner-data)]
+  WORKER -.-> EXT[rtl_433, SatDump, ffmpeg]
+  SHARED --> UI[ui pages, egui]
+  UI -->|START / STOP| ENGINE
+  UI -.->|tune, gain, squelch| WORKER
+  CLI[command line] --> ENGINE
+```
+## One mode at a time
+STARTing a mode stops the running one first (the dongle is released), then a new worker thread opens the source. The engine's tick, called by the interface and the command line, reaps a worker that died and starts armed satellite recordings at AOS.
+```mermaid
+flowchart LR
+  START([START pressed]) --> STOP[stop the running worker<br>max 4 s]
+  STOP --> OPEN[open source<br>spawn rtl_tcp, send rate, freq, gain]
+  OPEN -->|fails| ERR[error + cause and fix<br>shown on the page and in LOGS]
+  OPEN --> LOOP{read a block<br>of I/Q}
+  LOOP --> PROC[DSP, decode,<br>publish to Shared]
+  PROC --> CMDS[apply commands<br>from the UI]
+  CMDS --> LOOP
+  CMDS -->|STOP| REL([release the dongle])
+```
+## Source code map
+- main.rs — command line (gui, adsb, tv-scan, passes, survey, capture, iq-analyse, check…).
+- engine.rs — owns the single worker, orbit data and satellite arming.
+- sdr/ — sample sources: rtl_tcp client, simulator, raw IQ capture and analysis.
+- dsp/ — FFT, filters, decimators, NCO, FM/AM demodulators, PSK recovery, RDS, CTCSS, blind signal probe.
+- modes/ — one worker per page: spectrum, sweep, discover, radio (+ fast scanner), adsb, data (ACARS, AIS, APRS, POCSAG, DMR, HUNT), ism, weather, tv.
+- decoders/ — the bit-level protocol decoders.
+- tv/ — DVB-T via the chip's own demodulator, transport-stream parser.
+- orbit.rs — TLEs and SGP4 pass prediction. survey.rs — the unattended band tour.
+- ui/ — egui pages, theme, widgets, these diagrams (ui/diagram.rs draws the Mermaid sources in docs.md).
 ## External tools
 - rtl_tcp — streams samples (required).
 - rtl_433 — the ISM page; decodes 200+ device types.
@@ -83,6 +149,18 @@ To see more than 2.4 MHz, the tuner hops across the range, takes a spectrum at e
 ## What is broadcast
 Airliners and most aircraft carry a Mode S transponder that, about twice a second, broadcasts on 1090 MHz: a unique 24-bit address (ICAO), callsign, barometric altitude, GPS position, speed, heading, vertical rate and squawk code. Nobody needs to ask — it is "automatic dependent surveillance – broadcast".
 ## How we decode it
+```mermaid
+flowchart LR
+  IQ[I/Q 2 Msps] --> MAG[magnitude]
+  MAG --> PRE{8 µs preamble?}
+  PRE -->|yes| BITS[56 / 112 bits]
+  BITS --> CRC{CRC ok?}
+  CRC -->|no| DROP([dropped])
+  CRC -->|yes| CPR[CPR even + odd<br>→ position]
+  CPR --> AC[(aircraft table)]
+  AC --> RADAR([radar + map])
+  AC --> DB[offline DB / adsbdb]
+```
 Each message is 56 or 112 bits sent as pulses at 1 Mbit/s. We look for the fixed 8 µs preamble pattern, read the bits, and verify a 24-bit CRC. Position is sent in a compact form (CPR) split into "even" and "odd" frames; combining both (or one frame plus your own location) gives latitude/longitude. That is why your location setting matters.
 ## Range
 Aircraft at cruise altitude can be heard 200–400 km away with a good outdoor antenna; indoors maybe 50 km.
@@ -103,6 +181,17 @@ No. You need: a high pass (above ~25–30° is good, below ~15° is mostly noise
 ## Doppler
 The satellite moves at ~7 km/s, so its frequency appears up to ±3 kHz shifted (higher while approaching, lower while leaving). We predict and correct this from the orbit.
 ## Getting the image
+```mermaid
+flowchart LR
+  TLE[(TLE from Celestrak)] --> SGP4[SGP4 orbit model]
+  SGP4 --> PASS[passes for your station]
+  PASS --> ARM{armed?}
+  ARM -->|AOS - 20 s| REC[tune 137.x MHz,<br>doppler correction]
+  REC --> QPSK[QPSK demodulator<br>constellation]
+  QPSK --> CS16[(.cs16 baseband)]
+  CS16 --> SD{{SatDump}}
+  SD --> IMG([images])
+```
 During the pass we demodulate the QPSK signal (the 4 tight dots in the IQ plot = locked) and record it (.cs16). SatDump then does the error correction and image assembly. Recordings stay in ~/wave-scanner-data/meteor and can be decoded later from the RECORDINGS list.
 
 # Radio receiver
@@ -113,8 +202,31 @@ Besides the audio, FM stations hide extra signals above the hearing range: a 19 
 ## Walkie-talkies (PMR446)
 16 channels at 446.00625–446.19375 MHz, NFM, licence-free in Europe, 0.5 W — range a few km. Analog ones are plain FM voice: you simply hear them. Many add a CTCSS "privacy code": a low tone (67–254 Hz) the radios use to mute unwanted users — it does not encrypt anything; we detect and show it. Digital variants (dPMR446/DMR446) sound like buzzing; their IDs can be decoded, the voice codec (AMBE) can't.
 ## Squelch
+```mermaid
+flowchart LR
+  IQ[I/Q 1.152 Msps] --> NCO[NCO: shift channel<br>to 0 Hz]
+  NCO --> D1[decimate ÷4<br>288 kHz]
+  D1 --> D2[channel filter ÷6<br>48 kHz]
+  D2 --> DEM{AM / NFM / WFM<br>demodulator}
+  DEM --> SQ[squelch]
+  SQ --> AUDIO([speaker])
+  SQ --> WAV[(recording)]
+  D1 -->|WFM| RDS[RDS 57 kHz]
+  DEM -->|NFM| CT[CTCSS, DMR, POCSAG]
+```
 Mutes the speaker unless the signal is stronger than a threshold, so you don't listen to hiss. Set it a few dB above the noise.
 ## The scanner
+```mermaid
+flowchart TD
+  RANGE[scan range] --> WIN[split into ~1 MHz windows<br>avoiding the DC spike]
+  WIN --> MEAS[measure every channel of the window<br>from one FFT]
+  MEAS --> ACT{any channel above<br>noise + 8 dB?}
+  ACT -->|no| NEXT[next window]
+  NEXT --> MEAS
+  ACT -->|yes, strongest first| LISTEN[tune there, open squelch,<br>classify voice / digital]
+  LISTEN --> REC[(auto-record:<br>WAV + 48 kHz IQ)]
+  LISTEN -->|quiet 1.5 s| MEAS
+```
 Automatic: it tunes channel after channel (~5 per second) and stops by itself where someone transmits (squelch opens), stays while they talk, waits 1.5 s for a reply, then continues. It learns the noise level of the band and never uses a squelch lower than noise + 8 dB, so a too-low squelch can't stall it. Skip moves on, lock out skips a channel for the session.
 
 # ISM sensors
@@ -142,6 +254,33 @@ Your dongle was originally a TV stick: its RTL2832U chip contains a full DVB-T d
 - AGC: how much the chip amplifies; higher reading = stronger signal.
 ## Watching and recording
 The selected channel's packets are passed to ffmpeg, which decodes video (H.264, deinterlaced) and audio; frames are shown in the page. Recordings save the original stream (.ts, plays everywhere); optionally converted afterwards to H.265 (.mkv, ~3–5× smaller) with the GPU if available.
+
+# Diagnostics and survey
+## Raw IQ captures
+When a band only gives noise, record exactly what the dongle delivers and look at the numbers instead of guessing: `wave-scanner capture --freq 145.5,446.1 --gain auto,20,40 --secs 2`. Each capture is a .cu8 file (the dongle's raw unsigned 8-bit I/Q, readable by GQRX, SDR++, inspectrum or numpy), a .json with the tuning (frequency, gain, sample rate, ppm, time), a .txt report and a .png spectrum + waterfall. `wave-scanner iq-analyse file.cu8` reads one again.
+- RMS level: how many of the 256 ADC steps the noise uses. Below ~3 the converter only sees a few bits (gain far too low or no antenna signal); 8–40 is healthy; near 0/255 it clips.
+- Clipping: samples stuck at 0 or 255 — overload; lower the gain.
+- Noise floor and carriers: what stands out of the noise, with its width. Evenly spaced narrow carriers are interference (USB, power supplies, the 28.8 MHz clock), not stations.
+- DC spike: the receiver's own leak at the exact centre; the app always tunes channels off-centre.
+```mermaid
+flowchart LR
+  CAP[capture] --> CU8[(.cu8 raw I/Q)]
+  CAP --> JSON[(.json tuning)]
+  CU8 --> AN[analyse: levels, clipping,<br>spectrum, carriers]
+  AN --> TXT[.txt verdict]
+  AN --> PNG[.png spectrum + waterfall]
+```
+## Survey
+`wave-scanner survey` tours everything worth receiving around Madrid by itself — ADS-B, ACARS, airband voice, PMR446, 2 m and 70 cm ham, APRS, marine, the DMR/POCSAG hunt, ISM sensors and FM broadcast — with auto-record on, and writes report.md (and report.json) in ~/wave-scanner-data/survey/: what you can listen to (with the WAV files), read (decoded messages) and see (aircraft, sensors), plus a raw IQ health check of every band. `--list` shows the targets, `--only airband,pmr` picks some, `--scale 0.3` makes it quicker, `--gain 35` fixes the gain.
+```mermaid
+flowchart LR
+  PLAN[target list] --> T{next target}
+  T --> IQ[0.5 s raw IQ<br>health capture]
+  IQ --> RUN[run the mode<br>for its time]
+  RUN --> H[collect findings:<br>recordings, messages,<br>aircraft, sensors]
+  H --> T
+  H --> REP[(report.md + report.json)]
+```
 
 # Internet use and offline
 - Needs internet: map tiles (radar background), adsbdb.com aircraft details/photos/routes, Celestrak orbit updates.
