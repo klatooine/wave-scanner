@@ -8,6 +8,7 @@ pub mod data;
 pub mod discover;
 pub mod ism;
 pub mod radio;
+pub mod satrec;
 pub mod scanplan;
 pub mod spectrum;
 pub mod sweep;

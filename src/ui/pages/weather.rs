@@ -84,6 +84,10 @@ pub fn weather(app: &mut App, ui: &mut egui::Ui) {
     gain_row(app, ui);
     note(ui, "Antenna: a V-dipole (two 53 cm arms at 120°, flat, pointing N–S) or a QFH, outdoors with open sky. The stock whip will mostly hear noise.");
     ui.add_space(6.0);
+    egui::CollapsingHeader::new(RichText::new("All satellites").size(14.0).strong()).id_salt("allsats_hdr").default_open(true).show(ui, |ui| {
+        crate::ui::globe::satellites_panel(app, ui);
+    });
+    ui.add_space(6.0);
 
     ui.columns(2, |cols| {
         let ui = &mut cols[0];

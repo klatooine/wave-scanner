@@ -61,13 +61,13 @@ impl Engine {
             for info in orbit::SATS {
                 match orbit::load_sat(info, &dir, net) {
                     Ok(s) => sats.push(Arc::new(s)),
-                    Err(e) => crate::error!("orbit", "{}: {e}", info.name),
+                    Err(e) => crate::warn!("orbit", "{}: {e}", info.name),
                 }
             }
             let obs = Observer { lat: cfg.station_lat, lon: cfg.station_lon, alt_m: cfg.station_alt_m };
             let mut passes: Vec<Pass> = sats.iter().flat_map(|s| s.passes(&obs, chrono::Utc::now() - chrono::Duration::minutes(15), 36, 5.0)).collect();
             passes.sort_by_key(|p| p.aos);
-            crate::okay!("orbit", "{} Meteor passes predicted (next 36 h, >5° elevation)", passes.len());
+            crate::okay!("orbit", "{} satellite passes predicted (next 36 h, >5° elevation)", passes.len());
             let mut o = orbit.lock();
             o.sats = sats;
             o.passes = passes;

@@ -29,6 +29,10 @@ pub struct Params {
 }
 
 pub fn run(ctx: Ctx, p: Params) -> Result<()> {
+    // ISS, amateur and beacon satellites: Doppler-corrected 48 kHz recording instead of LRPT
+    if crate::orbit::SATS.get(p.sat_index).is_some_and(|s| s.kind != crate::orbit::SatKind::Lrpt) {
+        return super::satrec::run(ctx, p);
+    }
     let center = p.freq_hz - OFFSET;
     let mut src = sdr::open(&ctx.cfg, center as u32, RATE)?;
     let sat_name = crate::orbit::SATS.get(p.sat_index).map(|s| s.name).unwrap_or("?").to_string();

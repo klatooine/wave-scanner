@@ -60,7 +60,7 @@ enum Command {
         #[arg(long, default_value_t = 48)]
         to: u32,
     },
-    /// Predict Meteor-M passes for your station
+    /// Predict satellite passes (Meteor, ISS, amateur sats) for your station
     Passes {
         #[arg(long, default_value_t = 24)]
         hours: i64,
@@ -173,11 +173,13 @@ fn main() -> anyhow::Result<()> {
             let obs = orbit::Observer { lat: cfg.station_lat, lon: cfg.station_lon, alt_m: cfg.station_alt_m };
             let mut all = vec![];
             for info in orbit::SATS {
-                let sat = orbit::load_sat(info, &cfg.subdir("tle"), true)?;
-                all.extend(sat.passes(&obs, chrono::Utc::now(), hours, min_el));
+                match orbit::load_sat(info, &cfg.subdir("tle"), true) {
+                    Ok(sat) => all.extend(sat.passes(&obs, chrono::Utc::now(), hours, min_el)),
+                    Err(e) => eprintln!("{}: {e}", info.name),
+                }
             }
             all.sort_by_key(|p| p.aos);
-            println!("Meteor passes for {:.4}, {:.4} (next {hours} h, ≥{min_el}°):", obs.lat, obs.lon);
+            println!("Satellite passes for {:.4}, {:.4} (next {hours} h, ≥{min_el}°):", obs.lat, obs.lon);
             println!("{:<12} {:<20} {:<10} {:>6} {:>9}", "SAT", "AOS (local)", "LOS", "MAX", "DIR");
             for p in all {
                 println!(

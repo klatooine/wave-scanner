@@ -1,15 +1,38 @@
-//! TLE management, SGP4 propagation and pass prediction for the Meteor-M satellites.
+//! TLE management, SGP4 propagation and pass prediction for the satellites an RTL-SDR can hear:
+//! the Meteor-M weather satellites (LRPT images), the ISS and amateur satellites (FM voice,
+//! APRS, SSTV, telemetry beacons).
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use std::path::Path;
+
+/// What a satellite sends, i.e. how it is received and recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SatKind {
+    /// Meteor LRPT: QPSK images, decoded by SatDump
+    Lrpt,
+    /// narrow FM (voice repeater, APRS, SSTV): audio WAV + baseband IQ
+    Fm,
+    /// digital telemetry beacon (BPSK / GMSK): baseband IQ for later decoding
+    Beacon,
+}
+
+impl SatKind {
+    pub fn name(self) -> &'static str {
+        match self { SatKind::Lrpt => "LRPT images", SatKind::Fm => "FM", SatKind::Beacon => "telemetry" }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SatInfo {
     pub name: &'static str,
     pub norad: u32,
     pub freqs_mhz: &'static [f64],
+    pub kind: SatKind,
+    /// what you can get from it
+    pub what: &'static str,
     /// Fallback TLE (used only when Celestrak is unreachable — accuracy degrades with age).
-    pub tle: (&'static str, &'static str),
+    /// Satellites without one are skipped until a TLE could be downloaded once.
+    pub tle: Option<(&'static str, &'static str)>,
 }
 
 pub const SATS: &[SatInfo] = &[
@@ -17,19 +40,63 @@ pub const SATS: &[SatInfo] = &[
         name: "METEOR-M2 3",
         norad: 57166,
         freqs_mhz: &[137.900, 137.100],
-        tle: (
+        kind: SatKind::Lrpt,
+        what: "weather images (visible + infrared), 72k LRPT",
+        tle: Some((
             "1 57166U 23091A   26142.31218763 -.00000009  00000-0  14826-4 0  9991",
             "2 57166  98.6096 197.8175 0002938 235.3286 124.7616 14.24044287150834",
-        ),
+        )),
     },
     SatInfo {
         name: "METEOR-M2 4",
         norad: 59051,
         freqs_mhz: &[137.900, 137.100],
-        tle: (
+        kind: SatKind::Lrpt,
+        what: "weather images (visible + infrared), 72k LRPT",
+        tle: Some((
             "1 59051U 24039A   26167.62069696  .00000001  00000-0  19950-4 0  9993",
             "2 59051  98.7010 126.9258 0007253 162.5453 197.5976 14.22429458119188",
-        ),
+        )),
+    },
+    SatInfo {
+        name: "ISS",
+        norad: 25544,
+        freqs_mhz: &[145.800, 145.825, 437.800],
+        kind: SatKind::Fm,
+        what: "crew voice contacts and SSTV image events on 145.800, APRS digipeater on 145.825, cross-band repeater 437.800",
+        tle: None,
+    },
+    SatInfo {
+        name: "SO-50",
+        norad: 27607,
+        freqs_mhz: &[436.795],
+        kind: SatKind::Fm,
+        what: "FM amateur repeater (SaudiSat-1C): hams talking through it during passes",
+        tle: None,
+    },
+    SatInfo {
+        name: "PO-101",
+        norad: 43678,
+        freqs_mhz: &[145.900],
+        kind: SatKind::Fm,
+        what: "FM amateur repeater (Diwata-2), switched on for scheduled passes",
+        tle: None,
+    },
+    SatInfo {
+        name: "AO-73",
+        norad: 39444,
+        freqs_mhz: &[145.935],
+        kind: SatKind::Beacon,
+        what: "FUNcube-1 1k2 BPSK telemetry beacon (decode with the FUNcube dashboard / SatDump)",
+        tle: None,
+    },
+    SatInfo {
+        name: "IO-117",
+        norad: 53106,
+        freqs_mhz: &[435.310],
+        kind: SatKind::Beacon,
+        what: "GreenCube 1k2 GMSK digipeater, high orbit (6000 km): long passes",
+        tle: None,
     },
 ];
 
@@ -112,7 +179,8 @@ pub fn load_sat(info: &SatInfo, cache_dir: &Path, allow_net: bool) -> Result<Sat
         let (e, c) = parse(info.name, &a, &b)?;
         return Ok(Sat { info: info.clone(), elements: e, constants: c, tle_source: "stale cache".into() });
     }
-    let (e, c) = parse(info.name, info.tle.0, info.tle.1)?;
+    let (l1, l2) = info.tle.ok_or_else(|| anyhow!("no TLE yet (offline and nothing cached) — it is downloaded from Celestrak when online"))?;
+    let (e, c) = parse(info.name, l1, l2)?;
     crate::warn!("orbit", "{}: using built-in fallback TLE (epoch {}) — predictions may be off by minutes", info.name, e.datetime);
     Ok(Sat { info: info.clone(), elements: e, constants: c, tle_source: "built-in".into() })
 }
@@ -147,6 +215,18 @@ impl Sat {
         let (s, c) = g.sin_cos();
         let [x, y, z] = p.position;
         Some([c * x + s * y, -s * x + c * y, z])
+    }
+
+    /// Point under the satellite: (latitude°, longitude°, altitude km), spherical earth.
+    pub fn subpoint(&self, t: &DateTime<Utc>) -> Option<(f64, f64, f64)> {
+        let [x, y, z] = self.ecef(t)?;
+        let r = (x * x + y * y + z * z).sqrt();
+        Some(((z / r).asin().to_degrees(), y.atan2(x).to_degrees(), r - 6371.0))
+    }
+
+    /// Orbital period in minutes (from the mean motion).
+    pub fn period_min(&self) -> f64 {
+        1440.0 / self.elements.mean_motion.max(0.1)
     }
 
     pub fn look(&self, obs: &Observer, t: &DateTime<Utc>) -> Option<Look> {
