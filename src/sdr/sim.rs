@@ -315,7 +315,7 @@ impl IqSource for SimSource {
                     }
                     Kind::Ook => {
                         let cyc = (t * 0.25) % 1.0;
-                        let bit = ((t * 2000.0) as u32 * 0x45d9f3b) >> 31 == 1;
+                        let bit = ((t * 2000.0) as u32).wrapping_mul(0x45d9f3b) >> 31 == 1;
                         (off, if cyc < 0.08 && bit { 1.0 } else { 0.0 })
                     }
                     Kind::Carrier => (off, 1.0),

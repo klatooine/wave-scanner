@@ -13,6 +13,7 @@ mod modes;
 mod orbit;
 mod sdr;
 mod state;
+mod survey;
 mod tv;
 mod ui;
 
@@ -78,6 +79,8 @@ enum Command {
     Check,
     /// Record raw IQ from the dongle (.cu8 + .json metadata + .txt report + .png spectrum)
     Capture(sdr::capture::CaptureArgs),
+    /// Unattended tour of the Madrid bands (aircraft, airband, PMR, ham, data, sensors, FM) → report.md
+    Survey(survey::SurveyArgs),
     /// Analyse a raw IQ capture (.cu8): levels, clipping, noise floor, carriers, verdict
     IqAnalyse {
         input: PathBuf,
@@ -204,6 +207,11 @@ fn main() -> anyhow::Result<()> {
             for p in sdr::capture::run(&cfg, &a)? {
                 print!("\n{}\n{}", p.display(), std::fs::read_to_string(p.with_extension("txt")).unwrap_or_default());
             }
+        }
+        Command::Survey(a) => {
+            log::set_echo(true);
+            let p = survey::run(&cfg, &a)?;
+            if !a.list { print!("\n{}", std::fs::read_to_string(&p).unwrap_or_default()); }
         }
         Command::IqAnalyse { input, freq, rate } => {
             print!("{}", sdr::capture::analyse(&input, freq, rate)?);

@@ -134,8 +134,9 @@ pub fn capture_one(cfg: &Config, center_hz: f64, rate: u32, gain: Option<f32>, s
     let mut src = super::open(&c, center_hz.round() as u32, rate)?;
     let now = chrono::Utc::now();
     let gtxt = gain.map(|g| format!("{g:.1}dB")).unwrap_or_else(|| "auto".into());
-    let stem = format!("{}_{:.4}MHz_{}ksps_{}{}", now.format("%Y%m%d-%H%M%S"), center_hz / 1e6, rate / 1000, gtxt,
+    let stem = format!("{}_{:.4}MHz_{}ksps_{}{}", now.with_timezone(&chrono::Local).format("%Y%m%d-%H%M%S"), center_hz / 1e6, rate / 1000, gtxt,
         if cfg.simulate { "_SIM" } else { "" });
+    std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{stem}.cu8"));
     let mut w = BufWriter::new(std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?);
     let mut buf = vec![];
@@ -293,6 +294,12 @@ fn analyse_bytes(raw: &[u8], meta: &Meta) -> (Stats, Vec<Vec<f32>>) {
         carriers.push(Carrier { freq_hz: meta.center_hz + off, offset_hz: off, snr_db: snr, width_hz: (hi - lo + 1) as f64 * bin_hz });
     }
     carriers.sort_by(|a, b| b.snr_db.partial_cmp(&a.snr_db).unwrap());
+    // a wide signal has many spectral peaks: keep only its strongest one
+    let mut kept: Vec<Carrier> = vec![];
+    for c in carriers {
+        if !kept.iter().any(|k| (k.freq_hz - c.freq_hz).abs() < k.width_hz / 2.0 + 2.0 * bin_hz) { kept.push(c); }
+    }
+    let carriers = kept;
     let unsteady = {
         let mut v = frame_pow.clone();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -344,9 +351,9 @@ fn verdict(s: &Stats, m: &Meta) -> Vec<String> {
             v.push(format!("{wide} very wide humps outside the FM band: typical of overload/intermod or USB/PC noise, not real channels"));
         }
         // equally spaced carriers = interference comb (USB, switching supply, clock harmonics)
-        let mut f: Vec<f64> = s.carriers.iter().map(|c| c.freq_hz).collect();
+        let mut f: Vec<f64> = s.carriers.iter().filter(|c| c.width_hz < 5_000.0).map(|c| c.freq_hz).collect();
         f.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        if f.len() >= 4 {
+        if f.len() >= 5 {
             let d: Vec<f64> = f.windows(2).map(|w| w[1] - w[0]).collect();
             let mut ds = d.clone();
             ds.sort_by(|a, b| a.partial_cmp(b).unwrap());
