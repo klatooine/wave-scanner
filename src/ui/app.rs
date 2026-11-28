@@ -21,6 +21,8 @@ pub enum Page {
     Adsb,
     Weather,
     Radio,
+    /// every recording: play, tag, filter; overnight scheduler
+    Recordings,
     Ism,
     Data,
     Tv,
@@ -56,10 +58,11 @@ impl Page {
         }
     }
     /// top-bar tabs: (page, label, tooltip)
-    pub const NAV: [(Page, &'static str, &'static str); 11] = [
+    pub const NAV: [(Page, &'static str, &'static str); 12] = [
         (Page::Spectrum, "Spectrum", "live spectrum + waterfall, click a signal to inspect it"),
         (Page::Scan, "Scan", "scan the whole range and keep everything above the noise"),
         (Page::Radio, "Radio", "listen: FM / AM / NFM, channel scanner, recordings"),
+        (Page::Recordings, "Recordings", "every call and pass recorded: play, tag, filter · overnight scheduler"),
         (Page::Adsb, "ADS-B", "aircraft on 1090 MHz, with the map"),
         (Page::Weather, "Satellites", "Meteor LRPT weather images"),
         (Page::Ism, "ISM", "433 / 868 MHz sensors and remotes"),
@@ -98,6 +101,18 @@ pub struct InspectForm { pub step_hz: f64, pub auto_centre: bool, pub tab: u8, p
 
 pub struct App {
     pub engine: Engine,
+    pub recs: crate::recordings::Index,
+    pub player: crate::recordings::Player,
+    pub rec_filter: crate::recordings::Filter,
+    pub rec_sel: Option<String>,
+    pub rec_tag_input: String,
+    pub rec_limit: usize,
+    pub rec_volume: f32,
+    pub sched_until: String,
+    pub acars: crate::msglog::AcarsIndex,
+    pub atc: crate::modes::atc::AtcTable,
+    /// the aircraft whose controller the radio was tuned to from the ADS-B page
+    pub atc_for: Option<(u32, String, f64)>,
     pub signals: crate::ui::signals::ListState,
     pub insp: InspectForm,
     pub page: Page,
@@ -157,6 +172,17 @@ impl App {
         engine.shared.lock().weather.images = wx_images;
         crate::okay!("init", "wave-scanner ready — pick a page at the top, then press Start");
         Self {
+            recs: crate::recordings::Index::new(&cfg.data_dir),
+            player: Default::default(),
+            rec_filter: Default::default(),
+            rec_sel: None,
+            rec_tag_input: String::new(),
+            rec_limit: 200,
+            rec_volume: 1.0,
+            sched_until: "07:00".into(),
+            acars: Default::default(),
+            atc: crate::modes::atc::AtcTable::load(&cfg.data_dir),
+            atc_for: None,
             engine,
             signals: Default::default(),
             insp: InspectForm { step_hz: 100.0, auto_centre: false, tab: 0, hex_mode: 0, last_centre: None, came_from: Page::Spectrum },
@@ -214,6 +240,7 @@ impl App {
             "adsb" | "ads-b" | "sky" => Page::Adsb,
             "meteor" | "weather" | "sat" => Page::Weather,
             "radio" => Page::Radio,
+            "recordings" | "recs" | "log" => Page::Recordings,
             "ism" | "433" => Page::Ism,
             "data" | "digital" => Page::Data,
             "tv" | "dvb" | "dvbt" => Page::Tv,
@@ -239,6 +266,8 @@ impl App {
     }
 
     pub fn start(&mut self, p: StartParams) {
+        // starting something by hand takes the dongle back from the overnight scheduler
+        if self.engine.sched.is_some() { self.engine.stop_schedule(); }
         self.engine.start(p);
     }
 
@@ -277,6 +306,7 @@ impl App {
                     let b = egui::Button::new(RichText::new("■  Stop").color(RED).font(bold(13.0))).fill(Color32::TRANSPARENT).stroke(egui::Stroke::new(1.0, RED)).corner_radius(6.0);
                     if ui.add(b).on_hover_text("stop the receiver").clicked() {
                         if k == ModeKind::Weather { self.engine.armed = None; }
+                        self.engine.stop_schedule();
                         self.engine.stop();
                     }
                     let up = self.engine.shared.lock().active.as_ref().map(|a| a.started.elapsed().as_secs()).unwrap_or(0);
@@ -284,6 +314,10 @@ impl App {
                     if r.on_hover_text("go to it").clicked() { self.page = Page::of(k); }
                 } else {
                     ui.label(RichText::new("idle · dongle free").font(mono(12.0)).color(GREEN_DIM));
+                }
+                if let Some(st) = self.engine.sched.as_ref().map(|s| s.status.clone()) {
+                    let r = ui.add(egui::Label::new(RichText::new(" Overnight ").color(ON_ACCENT).background_color(CYAN).font(bold(11.0))).sense(egui::Sense::click()));
+                    if r.on_hover_text(format!("overnight scheduler: {st}")).clicked() { self.page = Page::Recordings; }
                 }
                 if self.engine.cfg.simulate {
                     ui.label(RichText::new(" SIMULATOR ").color(BG).background_color(MAGENTA).font(bold(11.0)));
@@ -347,7 +381,7 @@ impl App {
     }
 
     fn hotkeys(&mut self, ctx: &egui::Context) {
-        let keys = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11];
+        let keys = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];
         ctx.input(|i| {
             for (k, (p, ..)) in keys.iter().zip(Page::NAV.iter()) {
                 if i.key_pressed(*k) { self.page = *p; }
@@ -395,6 +429,7 @@ impl eframe::App for App {
                     Page::Adsb => super::pages::adsb(self, ui),
                     Page::Weather => super::pages::weather(self, ui),
                     Page::Radio => super::pages::radio(self, ui),
+                    Page::Recordings => super::pages::recordings(self, ui),
                     Page::Ism => super::pages::ism(self, ui),
                     Page::Data => super::pages::data(self, ui),
                     Page::Tv => super::pages::tv(self, ui),

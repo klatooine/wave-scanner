@@ -159,7 +159,7 @@ pub struct RadarInput {
 
 /// Radar scope (north up) centered on `view` (lat, lon); range rings are measured from the station.
 #[allow(clippy::too_many_arguments)]
-pub fn radar(ui: &mut egui::Ui, planes: &[&Aircraft], station: (f64, f64), view: (f64, f64), range_km: f32, t: f64, selected: Option<u32>, map: Option<RadarMap>, side: f32) -> RadarInput {
+pub fn radar(ui: &mut egui::Ui, planes: &[&Aircraft], station: (f64, f64), view: (f64, f64), range_km: f32, t: f64, selected: Option<u32>, map: Option<RadarMap>, side: f32, marks: &std::collections::HashSet<u32>) -> RadarInput {
     let (resp, p) = ui.allocate_painter(Vec2::splat(side), Sense::click_and_drag());
     let r = resp.rect;
     let c = r.center();
@@ -248,6 +248,11 @@ pub fn radar(ui: &mut egui::Ui, planes: &[&Aircraft], station: (f64, f64), view:
         let label = if a.callsign.is_empty() { format!("{:06X}", a.icao) } else { a.callsign.clone() };
         let alt = a.alt_ft.map(|x| format!("FL{:03}", x / 100)).unwrap_or_default();
         pc.text(pos + Vec2::new(9.0, -9.0), Align2::LEFT_BOTTOM, label, FontId::monospace(10.5), col);
+        if marks.contains(&a.icao) {
+            // has ACARS messages: small envelope-ish square left of the label
+            let m = egui::Rect::from_center_size(pos + Vec2::new(-10.0, -10.0), Vec2::new(7.0, 5.0));
+            pc.rect_filled(m, 1.0, MAGENTA);
+        }
         if !stale { pc.text(pos + Vec2::new(9.0, -9.0), Align2::LEFT_TOP, alt, FontId::monospace(9.5), GREEN_DIM); }
         if let Some(cp) = click_pos {
             if (cp - pos).length() < 14.0 { input.clicked = Some(a.icao); }

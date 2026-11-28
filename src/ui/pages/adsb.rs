@@ -55,6 +55,15 @@ pub fn adsb(app: &mut App, ui: &mut egui::Ui) {
     };
     note(ui, &stats);
     let planes: Vec<&crate::state::Aircraft> = planes_owned.iter().collect();
+    // ACARS messages heard earlier (Data page, one dongle) matched to the aircraft on the map
+    app.acars.refresh(&app.engine.cfg.store_dir(), 30);
+    let marks: std::collections::HashSet<u32> = planes.iter().filter(|a| {
+        let reg = app.acdb.get(a.icao).map(|e| e.registration);
+        !app.acars.for_aircraft(reg.as_deref(), &a.callsign).is_empty()
+    }).map(|a| a.icao).collect();
+    if app.acars.total > 0 {
+        note(ui, &format!("{} ACARS message(s) in the last 24 h · {} aircraft on the map have some (magenta mark)", app.acars.total, marks.len()));
+    }
     let t = app.t0.elapsed().as_secs_f64();
     let station = (app.engine.cfg.station_lat, app.engine.cfg.station_lon);
     let view = app.radar_view.unwrap_or(station);
@@ -68,7 +77,7 @@ pub fn adsb(app: &mut App, ui: &mut egui::Ui) {
             opacity: app.engine.cfg.map_opacity,
             labels: app.engine.cfg.map_labels,
         });
-        let inp = widgets::radar(ui, &planes, station, view, range, t, app.selected_plane, map, side);
+        let inp = widgets::radar(ui, &planes, station, view, range, t, app.selected_plane, map, side, &marks);
         if let Some(icao) = inp.clicked { app.selected_plane = Some(icao); }
         if let Some(v) = inp.pan_to { app.radar_view = Some(v); }
         if inp.reset { app.radar_view = None; }
@@ -207,6 +216,9 @@ pub(crate) fn aircraft_details(app: &mut App, ui: &mut egui::Ui, a: &crate::stat
                     if !a.callsign.is_empty() { ui.hyperlink_to("flightradar24", format!("https://www.flightradar24.com/{}", a.callsign)); }
                 });
                 note(ui, "registration/type from the offline database (if downloaded); operator, route and photo from adsbdb.com when online lookups are on");
+                ui.add_space(4.0);
+                controller_row(app, ui, a);
+                acars_list(app, ui, a, offline.as_ref().map(|e| e.registration.clone()));
             });
             if let Some(url) = photo {
                 if !app.photo_tex.contains_key(&url) {
@@ -330,3 +342,57 @@ pub(crate) fn offline_panel(app: &mut App, ui: &mut egui::Ui) {
 }
 
 // ------------------------------------------------------------------ meteor pass details + recordings
+
+/// "Hear its controller": the likely ATC frequencies for this aircraft, one click to listen.
+fn controller_row(app: &mut App, ui: &mut egui::Ui, a: &crate::state::Aircraft) {
+    app.recs.refresh(60);
+    let heard = app.recs.heard_khz(chrono::Local::now() - chrono::Duration::days(7));
+    let picks = crate::modes::atc::pick(a, &app.atc, &heard);
+    let Some(first) = picks.first() else { return };
+    ui.label(RichText::new("Hear its controller").font(bold(13.0)).color(TEXT));
+    note(ui, &format!("likely {} — {}", first.freq.role.name(), first.why));
+    let mut go = None;
+    ui.horizontal_wrapped(|ui| {
+        for (i, p) in picks.iter().take(5).enumerate() {
+            let txt = format!("▶ {:.3} {}{}", p.freq.mhz, p.freq.name, if p.heard > 0 { format!(" · {} call{} here", p.heard, if p.heard == 1 { "" } else { "s" }) } else { String::new() });
+            let b = if i == 0 {
+                egui::Button::new(RichText::new(txt).color(ON_ACCENT).strong()).fill(CYAN).corner_radius(6.0)
+            } else {
+                egui::Button::new(RichText::new(txt).color(GREEN).size(12.0)).fill(PANEL2).corner_radius(6.0)
+            };
+            if ui.add(b).on_hover_text(format!("{} · {}", p.freq.role.name(), p.why)).clicked() { go = Some(p.clone()); }
+        }
+    });
+    note(ui, &format!("switches the dongle from ADS-B to the radio (AM, auto squelch). Frequencies: {} — edit it if one is wrong", crate::modes::atc::AtcTable::path(&app.engine.cfg.data_dir).display()));
+    if let Some(p) = go {
+        let who = if a.callsign.trim().is_empty() { format!("{:06X}", a.icao) } else { a.callsign.trim().to_string() };
+        crate::okay!("atc", "{who}: listening to {} {:.3} MHz ({})", p.freq.name, p.freq.mhz, p.why);
+        app.radio.freq_mhz = p.freq.mhz;
+        app.radio.demod = Demod::Am;
+        // below the noise = automatic squelch (measured noise + 6 dB)
+        app.radio.squelch = -90.0;
+        app.atc_for = Some((a.icao, format!("{who} · {} ({})", p.freq.name, p.freq.role.name()), p.freq.mhz));
+        app.start(StartParams::Radio(modes::radio::Params { freq_hz: p.freq.mhz * 1e6, demod: Demod::Am, squelch_db: -90.0, volume: app.radio.volume, scan: None }));
+        app.page = Page::Radio;
+    }
+}
+
+/// ACARS messages of this aircraft from the last 24 h.
+fn acars_list(app: &mut App, ui: &mut egui::Ui, a: &crate::state::Aircraft, reg: Option<String>) {
+    let msgs: Vec<crate::msglog::LogMsg> = app.acars.for_aircraft(reg.as_deref(), &a.callsign).into_iter().cloned().collect();
+    if msgs.is_empty() {
+        note(ui, "no ACARS from this aircraft in the last 24 h (run Data → ACARS for a while to collect some; one dongle, so not at the same time as ADS-B)");
+        return;
+    }
+    egui::CollapsingHeader::new(RichText::new(format!("ACARS messages ({}, last 24 h)", msgs.len())).color(MAGENTA)).id_salt(("acars", a.icao)).default_open(true).show(ui, |ui| {
+        for m in msgs.iter().take(30) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(time::hms(&m.time)).font(mono(11.5)).color(GREEN_DIM));
+                ui.label(RichText::new(&m.summary).size(12.0).color(WHITE));
+            });
+            if let Some(t) = m.field("text").filter(|t| t.len() > 100) {
+                ui.label(RichText::new(t).font(mono(11.0)).color(TEXT));
+            }
+        }
+    });
+}

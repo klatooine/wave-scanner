@@ -39,6 +39,8 @@ pub struct Config {
     pub online_lookups: bool,
     /// Convert finished TV recordings to H.265 (needs ffmpeg).
     pub tv_rec_h265: bool,
+    /// Overnight scheduler settings (Recordings page / `wave-scanner schedule`).
+    pub schedule: crate::sched::SchedConfig,
 }
 
 impl Default for Config {
@@ -72,6 +74,7 @@ impl Default for Config {
             map_tilejson: "https://tiles.openfreemap.org/planet".into(),
             online_lookups: true,
             tv_rec_h265: false,
+            schedule: Default::default(),
         }
     }
 }

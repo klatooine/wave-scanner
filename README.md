@@ -49,6 +49,9 @@ cargo run --release -- check            # tools + dongle test
 cargo run --release -- adsb             # headless aircraft table
 cargo run --release -- passes --hours 48 --min-el 20
 cargo run --release -- tv-scan          # headless DVB-T scan (UHF 21–48), prints channels
+cargo run --release -- schedule --dry-run          # tonight's plan: satellite passes + airband in between
+cargo run --release -- schedule --until 07:00      # run it (records everything; Ctrl-C stops cleanly)
+cargo run --release -- gui --page recordings       # every recording: play, tag, filter
 cargo run --release -- meteor-decode ~/wave-scanner-data/meteor/<file>.cs16
 cargo run --release -- apt-decode in.wav out.png
 cargo test --release                    # decoder/DSP/orbit tests

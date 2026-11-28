@@ -32,6 +32,8 @@ pub struct Engine {
     worker: Option<Worker>,
     /// Auto-record: start Meteor capture at the next AOS.
     pub armed: Option<modes::weather::Params>,
+    /// Overnight scheduler (satellite passes + airband), when running.
+    pub sched: Option<crate::sched::Scheduler>,
 }
 
 impl Engine {
@@ -40,12 +42,14 @@ impl Engine {
         sh.load_stations(&cfg.store_dir());
         sh.tv.load(&cfg.data_dir);
         sh.discoveries.load(&cfg.store_dir());
+        sh.ism.load_stations(&cfg.store_dir());
         let e = Self {
             shared: Arc::new(Mutex::new(sh)),
             orbit: Arc::new(Mutex::new(OrbitState::default())),
             cfg,
             worker: None,
             armed: None,
+            sched: None,
         };
         e.reload_orbits(true);
         e
@@ -184,6 +188,23 @@ impl Engine {
         } else {
             self.shared.lock().weather.armed = false;
         }
+        if let Some(mut s) = self.sched.take() {
+            if s.tick(self) { self.sched = Some(s); }
+        }
+    }
+
+    /// Start the overnight scheduler (stops whatever runs now).
+    pub fn start_schedule(&mut self, cfg: crate::sched::SchedConfig, until: Option<chrono::DateTime<chrono::Utc>>) {
+        self.armed = None;
+        self.stop_schedule();
+        self.stop();
+        let mut s = crate::sched::Scheduler::new(cfg, until, &self.cfg.store_dir());
+        s.calls_before = self.shared.lock().radio.tx_saved.len();
+        self.sched = Some(s);
+    }
+
+    pub fn stop_schedule(&mut self) {
+        if let Some(mut s) = self.sched.take() { s.stop(self); }
     }
 }
 
@@ -193,6 +214,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.stop_schedule();
         self.shared.lock().discoveries.save(&self.cfg.store_dir());
         self.stop();
     }

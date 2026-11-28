@@ -10,6 +10,9 @@ mod dsp;
 mod decoders;
 mod engine;
 mod modes;
+mod msglog;
+mod recordings;
+mod sched;
 mod orbit;
 mod sdr;
 mod state;
@@ -97,6 +100,34 @@ enum Command {
         /// fixed tuner gain in dB for the recording (default: the configured gain)
         #[arg(long)]
         gain: Option<f32>,
+    },
+    /// Overnight scheduler: record every good satellite pass, scan + record the airband in between.
+    /// Leave it running (or install it as a systemd user service); Ctrl-C stops it cleanly.
+    Schedule {
+        /// stop at this local time ("07:00"), after a duration ("8h", "90m"), or never (default)
+        #[arg(long)]
+        until: Option<String>,
+        /// satellites, comma separated (default: the saved list, e.g. "METEOR-M2 3,METEOR-M2 4,ISS,SO-50")
+        #[arg(long, value_delimiter = ',')]
+        sats: Option<Vec<String>>,
+        /// only passes at least this high (degrees)
+        #[arg(long)]
+        min_el: Option<f64>,
+        /// don't scan the airband between passes
+        #[arg(long)]
+        no_airband: bool,
+        /// fixed tuner gain in dB (default 40)
+        #[arg(long)]
+        gain: Option<f32>,
+        /// airband scanner volume 0–1 (default 0 = silent)
+        #[arg(long)]
+        volume: Option<f32>,
+        /// only print the plan for the next 12 h (or until --until) and exit
+        #[arg(long)]
+        dry_run: bool,
+        /// also save these options as the defaults (used by the Recordings page too)
+        #[arg(long)]
+        save: bool,
     },
     /// Record raw IQ from the dongle (.cu8 + .json metadata + .txt report + .png spectrum)
     Capture(sdr::capture::CaptureArgs),
@@ -295,6 +326,66 @@ fn main() -> anyhow::Result<()> {
             std::thread::sleep(std::time::Duration::from_secs(2));
             while eng.shared.lock().weather.decoding { std::thread::sleep(std::time::Duration::from_secs(1)); }
             println!("done: {done} pass(es) recorded");
+        }
+        Command::Schedule { until, sats, min_el, no_airband, gain, volume, dry_run, save } => {
+            log::set_echo(true);
+            let mut sc = cfg.schedule.clone();
+            if let Some(v) = sats {
+                for n in &v {
+                    if sched::sat_index(n).is_none() {
+                        anyhow::bail!("unknown satellite {n:?}; known: {}", orbit::SATS.iter().map(|s| s.name).collect::<Vec<_>>().join(", "));
+                    }
+                }
+                sc.sats = v;
+            }
+            if let Some(v) = min_el { sc.min_el = v; }
+            if no_airband { sc.airband = false; }
+            if let Some(v) = gain { sc.gain_db = v; }
+            if let Some(v) = volume { sc.volume = v.clamp(0.0, 1.0); }
+            if save {
+                let mut c = config::Config::load();
+                c.schedule = sc.clone();
+                c.save()?;
+                println!("saved as defaults in {}", config::Config::path().display());
+            }
+            let end = match until.as_deref() {
+                Some(u) => Some(sched::parse_until(u, chrono::Local::now()).ok_or_else(|| anyhow::anyhow!("--until: use 07:00, 8h, 90m or an RFC 3339 time"))?),
+                None => None,
+            };
+            let mut eng = engine::Engine::new(cfg.clone());
+            let t0 = std::time::Instant::now();
+            while eng.orbit.lock().loading && t0.elapsed().as_secs() < 60 { std::thread::sleep(std::time::Duration::from_millis(200)); }
+            let now = chrono::Utc::now();
+            let plan_end = end.unwrap_or(now + chrono::Duration::hours(12)).min(now + chrono::Duration::hours(36));
+            println!("satellites {} · min {:.0}° · airband {} · gain {:.0} dB", sc.sats.join(", "), sc.min_el, if sc.airband { format!("{:.0}–{:.0} MHz", sc.airband_start_mhz, sc.airband_end_mhz) } else { "off".into() }, sc.gain_db);
+            println!("plan until {}:", plan_end.with_timezone(&chrono::Local).format("%a %H:%M"));
+            for st in sched::timeline(now, plan_end, &eng.orbit.lock().passes, &sc) { println!("  {}", st.describe()); }
+            if dry_run { return Ok(()); }
+            static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            extern "C" fn on_signal(_: libc::c_int) { STOP.store(true, std::sync::atomic::Ordering::Relaxed); }
+            unsafe {
+                libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+                libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+            }
+            println!("running — recordings go to {} (Ctrl-C to stop)", cfg.data_dir.display());
+            eng.start_schedule(sc, end);
+            let mut last = String::new();
+            let mut last_print = std::time::Instant::now();
+            while eng.sched.is_some() && !STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                eng.tick();
+                if let Some(s) = &eng.sched {
+                    let changed = s.status.split(" · ").next() != last.split(" · ").next();
+                    if changed || last_print.elapsed().as_secs() >= 600 {
+                        println!("{} {}", chrono::Local::now().format("%H:%M:%S"), s.status);
+                        last = s.status.clone();
+                        last_print = std::time::Instant::now();
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            eng.stop_schedule();
+            // let SatDump finish a Meteor decode that is still running
+            while eng.shared.lock().weather.decoding { std::thread::sleep(std::time::Duration::from_secs(1)); }
         }
         Command::Check => {
             log::set_echo(true);

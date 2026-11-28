@@ -37,6 +37,7 @@ pub fn ism(app: &mut App, ui: &mut egui::Ui) {
             s.ism.events.clear();
         }
     });
+    weather_stations(app, ui);
     let (devs, evs) = {
         let s = app.engine.shared.lock();
         (s.ism.devices.values().cloned().collect::<Vec<_>>(), s.ism.events.iter().take(200).cloned().collect::<Vec<_>>())
@@ -68,4 +69,75 @@ pub fn ism(app: &mut App, ui: &mut egui::Ui) {
             ui.label(RichText::new(format!("{} {:<22} #{:<10} {}", e.time, truncate(&e.model, 22), truncate(&e.id, 10), e.summary)).font(mono(11.5)).color(TEXT));
         }
     });
+}
+
+/// Cards for the weather stations heard (kept across restarts), with the last 24 h of temperature.
+fn weather_stations(app: &mut App, ui: &mut egui::Ui) {
+    let mut st: Vec<(String, crate::modes::ism::WxStation)> = app.engine.shared.lock().ism.stations.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    if st.is_empty() { return; }
+    let now = chrono::Utc::now().timestamp();
+    st.sort_by_key(|(_, s)| -s.last);
+    ui.add_space(6.0);
+    widgets::panel_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section(ui, &format!("Weather stations ({})", st.len()));
+        note(ui, &format!("temperature, humidity, wind and rain from 433/868 MHz sensors nearby (yours or the neighbours'). Kept in {}/ism/ — one CSV per station.", app.engine.cfg.store_dir().display()));
+        let mut forget = None;
+        ui.horizontal_wrapped(|ui| {
+            for (key, s) in &st {
+                egui::Frame::new().fill(BG).stroke(egui::Stroke::new(1.0, GRID)).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| ui.vertical(|ui| {
+                    ui.set_width(260.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(s.temp_c.map(|t| format!("{t:.1} °C")).unwrap_or_else(|| "—".into())).font(bold(22.0)).color(WHITE));
+                        if let Some(h) = s.humidity { ui.label(RichText::new(format!("{h:.0} %")).size(16.0).color(CYAN)); }
+                    });
+                    let rest: Vec<String> = s.summary().split(" · ").filter(|x| !x.ends_with("°C") && !x.ends_with(" %")).map(|x| x.to_string()).collect();
+                    if !rest.is_empty() { ui.add(egui::Label::new(RichText::new(rest.join(" · ")).size(12.0).color(TEXT)).wrap()); }
+                    temp_chart(ui, &s.history, now);
+                    let age = now - s.last;
+                    let ago = if age < 120 { format!("{age} s ago") } else if age < 7200 { format!("{} min ago", age / 60) } else { format!("{} h ago", age / 3600) };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{} #{}{} · {} · {} pkts{}", s.model, s.id, if s.channel.is_empty() { String::new() } else { format!(" ch {}", s.channel) }, ago, s.packets,
+                            match s.battery_ok { Some(false) => " · battery low", _ => "" })).size(10.5).color(GREEN_DIM));
+                    });
+                    if ui.small_button("forget").on_hover_text("remove this station from the list").clicked() { forget = Some(key.clone()); }
+                }));
+            }
+        });
+        if let Some(k) = forget {
+            let dir = app.engine.cfg.store_dir();
+            let mut s = app.engine.shared.lock();
+            s.ism.stations.remove(&k);
+            s.ism.save_stations(&dir);
+        }
+    });
+}
+
+fn temp_chart(ui: &mut egui::Ui, h: &std::collections::VecDeque<(i64, f32, Option<f32>)>, now: i64) {
+    let (resp, p) = ui.allocate_painter(Vec2::new(ui.available_width(), 46.0), egui::Sense::hover());
+    let r = resp.rect;
+    p.rect_filled(r, 3.0, PANEL2);
+    if h.len() < 2 {
+        p.text(r.center(), egui::Align2::CENTER_CENTER, "24 h chart fills in as readings arrive", egui::FontId::proportional(10.5), GREEN_DARK);
+        return;
+    }
+    let (lo, hi) = h.iter().fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x.1), b.max(x.1)));
+    let (lo, hi) = if hi - lo < 2.0 { ((lo + hi) / 2.0 - 1.0, (lo + hi) / 2.0 + 1.0) } else { (lo, hi) };
+    let pts: Vec<egui::Pos2> = h.iter().map(|(t, v, _)| {
+        let x = r.left() + r.width() * (1.0 - ((now - t) as f32 / 86_400.0).clamp(0.0, 1.0));
+        let y = r.bottom() - 4.0 - (v - lo) / (hi - lo) * (r.height() - 8.0);
+        egui::pos2(x, y)
+    }).collect();
+    p.add(egui::Shape::line(pts, egui::Stroke::new(1.5, AMBER)));
+    p.text(r.left_top() + Vec2::new(4.0, 2.0), egui::Align2::LEFT_TOP, format!("{hi:.1}°"), egui::FontId::monospace(9.5), GREEN_DIM);
+    p.text(r.left_bottom() + Vec2::new(4.0, -2.0), egui::Align2::LEFT_BOTTOM, format!("{lo:.1}° · 24 h"), egui::FontId::monospace(9.5), GREEN_DIM);
+    if resp.hovered() {
+        if let Some(pos) = resp.hover_pos() {
+            let t = now - ((1.0 - (pos.x - r.left()) / r.width()) * 86_400.0) as i64;
+            if let Some(x) = h.iter().min_by_key(|x| (x.0 - t).abs()) {
+                let when = chrono::DateTime::from_timestamp(x.0, 0).map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default();
+                resp.on_hover_text(format!("{when}: {:.1} °C{}", x.1, x.2.map(|h| format!(", {h:.0} %")).unwrap_or_default()));
+            }
+        }
+    }
 }

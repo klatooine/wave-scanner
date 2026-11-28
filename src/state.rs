@@ -188,6 +188,10 @@ pub struct IsmDevice {
 pub struct IsmState {
     pub events: VecDeque<IsmEvent>,
     pub devices: BTreeMap<String, IsmDevice>,
+    /// 433/868 MHz weather stations (temperature, humidity, wind, rain), kept across restarts
+    pub stations: BTreeMap<String, crate::modes::ism::WxStation>,
+    pub stations_dirty: bool,
+    pub stations_saved: Option<std::time::Instant>,
 }
 
 #[derive(Default)]

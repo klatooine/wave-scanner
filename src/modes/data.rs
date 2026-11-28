@@ -179,6 +179,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
 fn record(s: &mut crate::state::Shared, freq: f64, d: Decoded, cfg: &crate::config::Config) {
     let now = chrono::Utc::now();
     crate::data!(d.proto, "{} {}", d.from, d.summary);
+    crate::msglog::append(&cfg.store_dir(), now, freq, &d);
     if let Some(c) = s.data.channels.iter_mut().find(|c| c.freq == freq) { c.msgs += 1; }
     if let Some((key, name)) = &d.entity {
         let e = s.data.entities.entry(key.clone()).or_insert_with(|| DataEntity {

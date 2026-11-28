@@ -1,5 +1,37 @@
 # wave-scanner — changes
 
+## 28 Nov, night: overnight scheduler, recordings, plane → controller, more decoders
+
+- **Overnight scheduler.** Records every good satellite pass by itself and, in between, scans
+  the airband (118–137 MHz, 8.33 kHz, AM, auto squelch) with auto-record on. One dongle, so it
+  is always one or the other; when two passes overlap it takes the higher one. Fixed gain 40 dB
+  by default (given back when it stops). It runs inside the app (Recordings → Overnight
+  scheduler, with the plan for the night) or headless, which is the one to leave running:
+  `wave-scanner schedule --until 07:00` (`--dry-run` prints the plan, `--sats "METEOR-M2 3,ISS"`,
+  `--min-el 30`, `--no-airband`, `--gain 38`, `--save` keeps the options as defaults).
+  What it did goes to `wave-scanner-data/schedule/journal.log`. A systemd user unit is in
+  `contrib/wave-scanner-schedule.service`. Starting anything by hand, or Stop, ends it.
+- **Recordings tab.** Every airband/voice call, manual recording, satellite pass and Meteor
+  capture in one list: play in the app (or in mpv), ★ star, tags (ATC, pilot, ATIS, ham,
+  interesting, emergency, noise, keep, or your own), a note, filters (search, kind, today /
+  last night / 7 days, minimum length, tag, starred), open folder, "listen live here". Tags
+  are kept in `wave-scanner-data/recordings.json`.
+- **Hear a plane's controller.** Select an aircraft on ADS-B: "Hear its controller" offers the
+  likely ATC frequency from its phase of flight (ground, tower, approach, area control,
+  121.5 when it squawks 7500/7600/7700) and ranks frequencies where you have recorded calls
+  first. One click switches the dongle to the radio (AM, auto squelch); "Back to ADS-B" on
+  the Radio page returns. The Madrid frequency table is a starting point: it is written to
+  `wave-scanner-data/atc.json` so you can correct it.
+- **ACARS on the ADS-B map.** Decoded messages (ACARS, POCSAG, AIS, APRS, DMR) are now kept on
+  disk in `wave-scanner-data/decoded/<date>.jsonl`. ADS-B matches the last 24 h of ACARS to the
+  aircraft on the map by registration or flight number (IBE3456 ↔ IB3456): those get a magenta
+  mark, and the selected aircraft lists its messages. ACARS still has to be collected on the
+  Data page first (one dongle).
+- **433/868 MHz weather stations.** The ISM page shows each weather station it hears as a card
+  (temperature, humidity, wind, gusts, direction, rain, battery) with a 24 h temperature chart.
+  Kept across restarts, plus a CSV per station in `wave-scanner-data/ism/weather/`. Tyre
+  sensors and remotes are left out.
+
 ## 28 Nov, morning: TV in the simulator, and every page restyled
 
 - **"TV doesn't work" was the simulator.** The last test ran with `--sim`, and the simulator's

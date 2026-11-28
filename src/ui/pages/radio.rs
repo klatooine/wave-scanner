@@ -10,6 +10,22 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
         volume: app.radio.volume,
         scan: scan.then(|| ScanCfg { start_hz: app.radio.scan_start * 1e6, end_hz: app.radio.scan_end * 1e6, step_hz: app.radio.scan_step_khz * 1e3, voice_only: app.radio.voice_only }),
     };
+    if let Some((icao, what, mhz)) = app.atc_for.clone() {
+        let here = (app.radio.freq_mhz - mhz).abs() < 0.0005;
+        if here {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Listening for {what}")).color(CYAN).size(13.5));
+                if ui.small_button("Back to ADS-B").on_hover_text("restart ADS-B and select the aircraft again").clicked() {
+                    app.selected_plane = Some(icao);
+                    app.atc_for = None;
+                    app.start(StartParams::Adsb);
+                    app.page = Page::Adsb;
+                }
+            });
+        } else {
+            app.atc_for = None;
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if let Some(go) = widgets::start_stop(ui, running, other_active(app, ModeKind::Radio)) {

@@ -1,0 +1,22 @@
+# Overnight scheduler as a systemd *user* service (runs without the GUI, survives logging out
+# if lingering is enabled: `loginctl enable-linger $USER`).
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/wave-scanner-schedule.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user start wave-scanner-schedule     # tonight only
+#   journalctl --user -u wave-scanner-schedule -f    # what it is doing
+#
+# Satellites, min elevation, gain and airband range: `wave-scanner schedule … --save` once,
+# or the Recordings page in the app. Don't run the app's receiver at the same time: one dongle.
+[Unit]
+Description=wave-scanner overnight scheduler (satellite passes + airband recording)
+After=network-online.target
+
+[Service]
+ExecStart=%h/Development/wave-scanner/target/release/wave-scanner schedule --until 07:30
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
