@@ -76,6 +76,18 @@ enum Command {
     },
     /// Check external tools and try opening the dongle
     Check,
+    /// Record raw IQ from the dongle (.cu8 + .json metadata + .txt report + .png spectrum)
+    Capture(sdr::capture::CaptureArgs),
+    /// Analyse a raw IQ capture (.cu8): levels, clipping, noise floor, carriers, verdict
+    IqAnalyse {
+        input: PathBuf,
+        /// centre frequency in MHz (only needed without the .json sidecar)
+        #[arg(long)]
+        freq: Option<f64>,
+        /// sample rate in MS/s (only needed without the .json sidecar)
+        #[arg(long)]
+        rate: Option<f64>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -186,6 +198,15 @@ fn main() -> anyhow::Result<()> {
             while shared.lock().weather.decoding {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
+        }
+        Command::Capture(a) => {
+            log::set_echo(true);
+            for p in sdr::capture::run(&cfg, &a)? {
+                print!("\n{}\n{}", p.display(), std::fs::read_to_string(p.with_extension("txt")).unwrap_or_default());
+            }
+        }
+        Command::IqAnalyse { input, freq, rate } => {
+            print!("{}", sdr::capture::analyse(&input, freq, rate)?);
         }
         Command::Check => {
             log::set_echo(true);

@@ -1,5 +1,6 @@
 //! IQ sample sources. Real hardware goes through `rtl_tcp` (which lets us retune live
 //! without reopening the dongle); `sim` is a synthetic RF world for testing without hardware.
+pub mod capture;
 pub mod rtltcp;
 pub mod sim;
 
