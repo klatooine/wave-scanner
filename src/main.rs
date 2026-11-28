@@ -77,6 +77,24 @@ enum Command {
     },
     /// Check external tools and try opening the dongle
     Check,
+    /// Wait for the next pass(es) of a satellite, record them (Doppler-corrected) and decode
+    /// Meteor with SatDump — the headless version of the Satellites page's arm button
+    RecordPass {
+        /// satellite name as in `passes`, e.g. "METEOR-M2 3", ISS, SO-50
+        sat: String,
+        /// downlink in MHz (default: the satellite's first frequency)
+        #[arg(long)]
+        freq: Option<f64>,
+        /// only passes at least this high (degrees)
+        #[arg(long, default_value_t = 15.0)]
+        min_el: f64,
+        /// how many passes to record before exiting
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        /// fixed tuner gain in dB for the recording (default: the configured gain)
+        #[arg(long)]
+        gain: Option<f32>,
+    },
     /// Record raw IQ from the dongle (.cu8 + .json metadata + .txt report + .png spectrum)
     Capture(sdr::capture::CaptureArgs),
     /// Unattended tour of the Madrid bands (aircraft, airband, PMR, ham, data, sensors, FM) → report.md
@@ -227,6 +245,53 @@ fn main() -> anyhow::Result<()> {
                 let (wav, note) = sdr::capture::listen(&input, f, &demod)?;
                 println!("listen {f:.4} MHz {demod}: {note}\n  → {}", wav.display());
             }
+        }
+        Command::RecordPass { sat, freq, min_el, count, gain } => {
+            log::set_echo(true);
+            let norm = |x: &str| x.to_lowercase().replace([' ', '-'], "");
+            let i = orbit::SATS.iter().position(|s| norm(s.name) == norm(&sat))
+                .ok_or_else(|| anyhow::anyhow!("unknown satellite {sat:?}; known: {}", orbit::SATS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")))?;
+            let info = &orbit::SATS[i];
+            let mut cfg = cfg.clone();
+            if gain.is_some() { cfg.gain_db = gain; }
+            let mut eng = engine::Engine::new(cfg.clone());
+            let params = modes::weather::Params {
+                sat_index: i, freq_hz: freq.unwrap_or(info.freqs_mhz[0]) * 1e6, baud: 72_000, oqpsk: true,
+                record: true, auto_decode: true, until: None,
+            };
+            let mut done = 0;
+            let mut was_running = false;
+            let mut last_note = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+            loop {
+                // arm only for passes high enough; the engine starts the capture at AOS and stops at LOS
+                let next = {
+                    let o = eng.orbit.lock();
+                    o.passes.iter().find(|p| p.sat == info.name && p.los > chrono::Utc::now() && p.max_el >= min_el).cloned()
+                };
+                eng.armed = next.as_ref().map(|_| params.clone());
+                if let Some(p) = &next {
+                    if last_note.elapsed().as_secs() >= 600 {
+                        last_note = std::time::Instant::now();
+                        println!("next {} pass: {} → {} (max {:.0}°)", info.name, p.aos.with_timezone(&chrono::Local).format("%H:%M:%S"), p.los.with_timezone(&chrono::Local).format("%H:%M:%S"), p.max_el);
+                    }
+                }
+                eng.tick();
+                let running = eng.is_running(state::ModeKind::Weather);
+                if was_running && !running {
+                    done += 1;
+                    let s = eng.shared.lock();
+                    if let Some(e) = &s.last_error { eprintln!("capture failed: {e}"); }
+                    drop(s);
+                    if done >= count { break; }
+                }
+                was_running = running;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            eng.armed = None;
+            // let SatDump finish
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            while eng.shared.lock().weather.decoding { std::thread::sleep(std::time::Duration::from_secs(1)); }
+            println!("done: {done} pass(es) recorded");
         }
         Command::Check => {
             log::set_echo(true);
