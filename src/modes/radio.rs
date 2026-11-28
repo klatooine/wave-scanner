@@ -132,7 +132,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
     let mut fast: Option<Fast> = None;
     let mut goto_window: Option<usize> = p.scan.as_ref().map(|_| 0);
     let mut tx_seen = false;
-    // channels that held the scanner for 20 s (carriers, beacons): skipped for a minute
+    // channels that held the scanner for 15 s (carriers, beacons, interference): skipped for 15 minutes
     let mut snoozed: Vec<(f64, Instant)> = vec![];
     let mut raw: Vec<num_complex::Complex32> = vec![];
     let mut txrec = TxRecorder::new(ctx.cfg.subdir("radio").join("transmissions"), AUDIO_RATE);
@@ -327,7 +327,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
                 floor_hist.push_back(noise);
                 if floor_hist.len() > 200 { floor_hist.pop_front(); }
             }
-            snoozed.retain(|(_, t)| t.elapsed() < Duration::from_secs(60));
+            snoozed.retain(|(_, t)| t.elapsed() < Duration::from_secs(900));
             let near = |a: f64, b: f64| (a - b).abs() < fs.step / 2.0;
             let mut c: Vec<(usize, f32)> = win.chans.iter().copied().zip(lv.iter().copied())
                 .filter(|(i, p)| *p > noise + 6.0 && *p > squelch - 3.0
@@ -479,7 +479,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
             crate::info!("radio", "{:.4} MHz is digital ({}) — skipped (voice only)", freq / 1e6, kind.as_ref().map(|k| k.0.as_str()).unwrap_or("decoded data"));
             force_hop = true;
         }
-        let stuck = scan.is_some() && paused.is_none() && opened_at.map(|t| t.elapsed() > Duration::from_secs(20)).unwrap_or(false);
+        let stuck = scan.is_some() && paused.is_none() && opened_at.map(|t| t.elapsed() > Duration::from_secs(15)).unwrap_or(false);
         if open { tx_seen = true; }
         if open && !force_hop && !stuck {
             status = format!("STOPPED: activity on {:.4} MHz (resumes 1.5 s after it ends)", freq / 1e6);
@@ -505,8 +505,9 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
                 if force_hop || stuck || closed_since.elapsed() > Duration::from_millis(1500) || closed_since.elapsed() < Duration::from_millis(60) {
                     let natural = !force_hop && !stuck && tx_seen;
                     if stuck {
-                        crate::info!("radio", "{:.4} MHz has been on for 20 s (carrier or beacon?) — skipped for a minute", freq / 1e6);
+                        crate::info!("radio", "{:.4} MHz has been on for 15 s (carrier, beacon or interference) — skipped for 15 minutes, recording dropped", freq / 1e6);
                         snoozed.push((freq, Instant::now()));
+                        txrec.discard();
                     }
                     force_hop = false;
                     status = "SCANNING: checking ~1 MHz of channels at a time, stops when someone transmits".into();

@@ -111,6 +111,18 @@ struct Open {
     samples: u64,
     voiced: u64,
     last_open: Instant,
+    /// audio level of each block while the squelch was open, to tell speech from steady hiss
+    levels: Vec<f32>,
+}
+
+/// Speech and real signals go up and down; a weak carrier or plain hiss heard through an
+/// open squelch has an almost constant audio level. Needs ≥1 s of audio to judge.
+pub fn is_steady_hiss(levels: &[f32]) -> bool {
+    if levels.len() < 20 { return false; }
+    let mean = levels.iter().sum::<f32>() / levels.len() as f32;
+    if mean <= 1e-6 { return false; }
+    let var = levels.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / levels.len() as f32;
+    var.sqrt() / mean < 0.06
 }
 
 /// A finished, kept recording.
@@ -165,6 +177,7 @@ impl TxRecorder {
             }
             o.samples += af.len() as u64;
             if open {
+                if !af.is_empty() { o.levels.push((af.iter().map(|v| v * v).sum::<f32>() / af.len() as f32).sqrt()); }
                 o.voiced += af.len() as u64;
                 o.last_open = now;
             } else if now.duration_since(o.last_open) > self.hang {
@@ -180,13 +193,23 @@ impl TxRecorder {
         let _ = o.audio.finalize();
         if let Some(w) = o.iq { let _ = w.finalize(); }
         let voiced = o.voiced as f32 / self.rate as f32;
-        if voiced < self.min_secs {
+        if voiced < self.min_secs || is_steady_hiss(&o.levels) {
             // a noise blip, not a transmission
             let _ = std::fs::remove_file(&o.audio_path);
             if let Some(p) = &o.iq_path { let _ = std::fs::remove_file(p); }
             return None;
         }
         Some(Saved { audio: o.audio_path, iq: o.iq_path, freq: o.freq, secs: o.samples as f32 / self.rate as f32 })
+    }
+
+    /// Drop the recording in progress (the scanner found it is a carrier or interference).
+    pub fn discard(&mut self) {
+        if let Some(o) = self.cur.take() {
+            let _ = o.audio.finalize();
+            if let Some(w) = o.iq { let _ = w.finalize(); }
+            let _ = std::fs::remove_file(&o.audio_path);
+            if let Some(p) = &o.iq_path { let _ = std::fs::remove_file(p); }
+        }
     }
 
     fn start(&mut self, freq: f64, demod: &str, with_iq: bool) {
@@ -216,7 +239,7 @@ impl TxRecorder {
         } else {
             (None, None)
         };
-        self.cur = Some(Open { audio, iq, audio_path, iq_path, freq, samples: 0, voiced: 0, last_open: Instant::now() });
+        self.cur = Some(Open { audio, iq, audio_path, iq_path, freq, samples: 0, voiced: 0, last_open: Instant::now(), levels: vec![] });
     }
 }
 
@@ -282,15 +305,43 @@ mod tests {
     }
 
     #[test]
+    fn recorder_drops_steady_hiss() {
+        let dir = std::env::temp_dir().join(format!("ws_txhiss_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = TxRecorder::new(dir.clone(), 48_000);
+        let hiss = vec![0.4f32; 2400];
+        let mut t = Instant::now();
+        let mut got = None;
+        for i in 0..120 { t += Duration::from_millis(50); got = got.or(r.push(t, i < 80, 144.675e6, "NFM", &hiss, None)); }
+        assert!(got.is_none() && r.active().is_none(), "4 s of flat hiss kept");
+        let left: Vec<_> = walk(&dir);
+        assert!(left.is_empty(), "files left behind: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut v = vec![];
+        if let Ok(rd) = std::fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { v.extend(walk(&p)); } else { v.push(p); } } }
+        v
+    }
+
+    #[test]
     fn recorder_keeps_transmissions_and_drops_blips() {
         let dir = std::env::temp_dir().join(format!("ws_txrec_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut r = TxRecorder::new(dir.clone(), 48_000);
-        let blk = vec![0.1f32; 2400]; // 50 ms
+        // 50 ms blocks; the level goes up and down like speech (steady hiss would be dropped)
+        let loud = vec![0.1f32; 2400];
+        let soft = vec![0.02f32; 2400];
         let iq = vec![Complex32::new(0.1, -0.1); 2400];
         let t0 = Instant::now();
         let mut t = t0;
-        let mut step = |r: &mut TxRecorder, open: bool, f: f64| { t += Duration::from_millis(50); r.push(t, open, f, "NFM", &blk, Some(&iq)) };
+        let mut k = 0u32;
+        let mut step = |r: &mut TxRecorder, open: bool, f: f64| {
+            t += Duration::from_millis(50);
+            k += 1;
+            r.push(t, open, f, "NFM", if k % 4 < 2 { &loud } else { &soft }, Some(&iq))
+        };
         // 100 ms blip, then silence long enough to close it: dropped
         assert!(step(&mut r, true, 446.00625e6).is_none());
         assert!(step(&mut r, true, 446.00625e6).is_none());
@@ -315,5 +366,21 @@ mod tests {
         let kept = std::fs::read_dir(&dir).unwrap().flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap()).count();
         assert_eq!(kept, 4, "two transmissions × (audio + IQ); the blip was deleted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hiss_tests {
+    use super::is_steady_hiss;
+    #[test]
+    fn steady_hiss_vs_speech() {
+        // open-squelch hiss: level within ±3 %
+        let hiss: Vec<f32> = (0..60).map(|i| 0.45 + 0.01 * ((i * 7 % 5) as f32 - 2.0)).collect();
+        assert!(is_steady_hiss(&hiss));
+        // speech: syllables and pauses
+        let talk: Vec<f32> = (0..60).map(|i| if i % 7 < 4 { 0.3 + 0.05 * (i % 3) as f32 } else { 0.05 }).collect();
+        assert!(!is_steady_hiss(&talk));
+        // too short to judge
+        assert!(!is_steady_hiss(&hiss[..10]));
     }
 }
