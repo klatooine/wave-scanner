@@ -30,6 +30,8 @@ trait Front {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
     fn snapshot(&self) -> String { String::new() }
     fn next_ts_variant(&mut self) -> Option<String> { None }
+    /// called once tuned for watching (not while scanning)
+    fn prepare_watch(&mut self) {}
 }
 
 impl Front for rtl::Tv {
@@ -42,7 +44,7 @@ impl Front for rtl::Tv {
 
 pub fn run(ctx: Ctx, p: Params) -> Result<()> {
     let (mut fe, src): (Box<dyn Front>, String) = if ctx.cfg.simulate {
-        (Box::new(SimTv::new()), "simulator".into())
+        (Box::new(SimTv::new(ctx.cfg.store_dir())), "simulator".into())
     } else {
         crate::sdr::rtltcp::kill_stale(&ctx.cfg);
         let tv = rtl::Tv::open(ctx.cfg.device_index, ctx.cfg.gain_db)?;
@@ -263,6 +265,7 @@ fn watch(ctx: &Ctx, fe: &mut dyn Front, src: &str, ch: u32, mut want_view: Optio
     let hz = rtl::uhf_hz(ch);
     ctx.set_active(ModeKind::Tv, hz as f64, 8e6, src.to_string(), format!("UHF ch {ch} · tuning…"));
     fe.tune(hz)?;
+    fe.prepare_watch();
     crate::info!(SRC, "tuned to UHF ch {ch} ({:.0} MHz)", hz as f64 / 1e6);
     {
         let mut s = ctx.shared.lock();
@@ -418,14 +421,88 @@ fn watch(ctx: &Ctx, fe: &mut dyn Front, src: &str, ch: u32, mut want_view: Optio
 
 struct SimTv {
     muxes: HashMap<u32, (Vec<u8>, f32, f32)>,
+    /// per channel: transport stream id + services (id, name, type, LCN), to build real content
+    defs: HashMap<u32, (u16, Vec<(u16, String, u8, u16)>)>,
+    /// where generated test streams are cached
+    dir: std::path::PathBuf,
+    /// channels already given real pictures/sound (or that failed)
+    upgraded: std::collections::HashSet<u32>,
     cur: Option<u32>,
     tuned_at: Instant,
     pos: usize,
     cc: HashMap<u16, u8>,
 }
 
+/// The simulator's TV channels carry real (generated) pictures and sound when ffmpeg is
+/// installed: a test card and a tone per TV service, a tone per radio service. The elementary
+/// streams are encoded once per multiplex (cached) and interleaved with the simulator's own
+/// tables, so channel names, numbers and the guide stay the same.
+fn sim_content(dir: &std::path::Path, ch: u32, tsid: u16, services: &[(u16, String, u8, u16)]) -> Result<Vec<u8>> {
+    const SECS: u32 = 30;
+    let path = dir.join(format!("sim_tv_ch{ch}.ts"));
+    let es = match std::fs::read(&path) {
+        Ok(b) if b.len() > ts::PKT * 1000 => b,
+        _ => {
+            let ff = crate::sdr::which("ffmpeg").ok_or_else(|| anyhow::anyhow!("ffmpeg not installed"))?;
+            let _ = std::fs::create_dir_all(dir);
+            let patterns = ["testsrc2", "smptebars", "rgbtestsrc", "pal75bars", "testsrc", "smptehdbars"];
+            let mut c = std::process::Command::new(ff);
+            c.args(["-hide_banner", "-loglevel", "error", "-y"]);
+            let mut maps: Vec<String> = vec![];
+            let mut ids: Vec<String> = vec![];
+            let mut out_idx = 0;
+            let mut input = 0;
+            for (i, (_, _, st, _)) in services.iter().enumerate() {
+                let pmt = 0x100 + i as u16 * 0x10;
+                if *st != 2 {
+                    let pat = patterns[(ch as usize + i) % patterns.len()];
+                    c.args(["-f", "lavfi", "-i", &format!("{pat}=size=640x360:rate=25")]);
+                    maps.extend(["-map".into(), format!("{input}:v")]);
+                    ids.extend(["-streamid".into(), format!("{out_idx}:{}", pmt + 1)]);
+                    input += 1;
+                    out_idx += 1;
+                }
+                let tone = 330.0 + 110.0 * ((ch as usize * 3 + i) % 7) as f32;
+                c.args(["-f", "lavfi", "-i", &format!("sine=frequency={tone}:sample_rate=48000")]);
+                maps.extend(["-map".into(), format!("{input}:a")]);
+                ids.extend(["-streamid".into(), format!("{out_idx}:{}", pmt + 2)]);
+                input += 1;
+                out_idx += 1;
+            }
+            c.args(&maps).args(&ids).args(["-t", &SECS.to_string(), "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-g", "25", "-b:v", "600k", "-pix_fmt", "yuv420p", "-c:a", "ac3", "-b:a", "96k", "-f", "mpegts"]).arg(&path);
+            crate::info!(SRC, "simulator: making test pictures and sound for UHF {ch} (once, a few seconds)…");
+            let st = c.status()?;
+            if !st.success() { anyhow::bail!("ffmpeg failed ({st})"); }
+            std::fs::read(&path)?
+        }
+    };
+    // keep only the audio/video packets (our tables replace ffmpeg's)
+    let es_pids: std::collections::HashSet<u16> = (0..services.len()).flat_map(|i| { let p = 0x100 + i as u16 * 0x10; [p + 1, p + 2] }).collect();
+    let pkts: Vec<&[u8]> = es.chunks_exact(ts::PKT).filter(|p| p[0] == 0x47 && es_pids.contains(&(u16::from_be_bytes([p[1] & 0x1f, p[2]])))).collect();
+    if pkts.is_empty() { anyhow::bail!("no audio/video in generated stream"); }
+    let svc: Vec<(u16, &str, u8, u16)> = services.iter().map(|(a, b, c, d)| (*a, b.as_str(), *c, *d)).collect();
+    let psi = ts::sample_mux(tsid, &svc);
+    let mut null = [0xffu8; ts::PKT];
+    null[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
+    // pace like a ~20 Mbit/s multiplex: SECS seconds of packets in total, tables every ~100 ms
+    let total = (20_000_000 / 8 / ts::PKT) * SECS as usize;
+    let blocks = (SECS * 10) as usize;
+    let per_block = total / blocks;
+    let mut out = Vec::with_capacity(total * ts::PKT);
+    let mut k = 0;
+    for b in 0..blocks {
+        out.extend_from_slice(&psi);
+        let mut n = psi.len() / ts::PKT;
+        let end = pkts.len() * (b + 1) / blocks;
+        while k < end { out.extend_from_slice(pkts[k]); k += 1; n += 1; }
+        while n < per_block { out.extend_from_slice(&null); n += 1; }
+    }
+    Ok(out)
+}
+
 impl SimTv {
-    fn new() -> Self {
+    fn new(dir: std::path::PathBuf) -> Self {
         let defs: &[(u32, u16, &[(u16, &str, u8, u16)], f32, f32)] = &[
             (23, 0x044d, &[(0x0201, "La 1 HD", 0x19, 1), (0x0202, "La 2 HD", 0x19, 2), (0x0203, "Clan HD", 0x19, 23), (0x0204, "24h HD", 0x19, 24), (0x0210, "RNE Radio Nacional", 0x02, 0)], 26.5, 0.72),
             (30, 0x0450, &[(0x0301, "Antena 3 HD", 0x19, 3), (0x0302, "laSexta HD", 0x19, 6), (0x0303, "Neox", 0x16, 9), (0x0304, "Nova", 0x16, 10)], 23.1, 0.64),
@@ -449,7 +526,10 @@ impl SimTv {
                 muxes.insert(30, (b, 24.0, 0.7));
             }
         }
-        Self { muxes, cur: None, tuned_at: Instant::now(), pos: 0, cc: HashMap::new() }
+        let defs_map = defs.iter().map(|(ch, tsid, sv, ..)| (*ch, (*tsid, sv.iter().map(|(a, b, c, d)| (*a, b.to_string(), *c, *d)).collect()))).collect();
+        let mut upgraded = std::collections::HashSet::new();
+        if std::env::var("WS_SIM_TS").is_ok() { upgraded.insert(30); }
+        Self { muxes, defs: defs_map, dir, upgraded, cur: None, tuned_at: Instant::now(), pos: 0, cc: HashMap::new() }
     }
 }
 
@@ -462,6 +542,31 @@ impl Front for SimTv {
         Ok(())
     }
     fn status(&mut self) -> Result<Status> {
+        self.status_inner()
+    }
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.read_inner(buf)
+    }
+    fn prepare_watch(&mut self) {
+        if let Some(ch) = self.cur { self.upgrade(ch); }
+    }
+}
+
+impl SimTv {
+    /// Swap a channel's table-only stream for one with real pictures and sound (first read).
+    fn upgrade(&mut self, ch: u32) {
+        if !self.upgraded.insert(ch) { return; }
+        let Some((tsid, sv)) = self.defs.get(&ch).cloned() else { return };
+        match sim_content(&self.dir, ch, tsid, &sv) {
+            Ok(m) => {
+                if let Some(e) = self.muxes.get_mut(&ch) { e.0 = m; }
+                self.pos = 0;
+            }
+            Err(e) => crate::info!(SRC, "simulator: UHF {ch} has channel lists only, no picture or sound ({e})"),
+        }
+    }
+
+    fn status_inner(&mut self) -> Result<Status> {
         let t = self.tuned_at.elapsed().as_secs_f32();
         let Some(ch) = self.cur else { return Ok(Status::default()) };
         let jitter = ((t * 3.1).sin() * 0.6) as f32;
@@ -471,7 +576,7 @@ impl Front for SimTv {
             None => Status { fsm: 2, strength: 0.08 + (ch % 5) as f32 * 0.02, ..Default::default() },
         })
     }
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+    fn read_inner(&mut self, buf: &mut [u8]) -> Result<usize> {
         std::thread::sleep(Duration::from_millis(15));
         let Some((m, ..)) = self.cur.and_then(|c| self.muxes.get(&c)).filter(|_| self.tuned_at.elapsed().as_secs_f32() > 0.5) else { return Ok(0) };
         let want = (buf.len() / ts::PKT).min(200);
@@ -746,4 +851,29 @@ pub fn convert_h265(shared: std::sync::Arc<parking_lot::Mutex<crate::state::Shar
         crate::warn!(SRC, "H.265 conversion failed — the .ts recording was kept");
         shared.lock().tv.converting = None;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Simulator channels get real audio/video packets on the PIDs their tables announce,
+    /// for TV and radio services alike (skipped when ffmpeg isn't installed).
+    #[test]
+    fn sim_content_has_audio_and_video_where_announced() {
+        if crate::sdr::which("ffmpeg").is_none() { return; }
+        let dir = std::env::temp_dir().join(format!("ws_simtv_{}", std::process::id()));
+        let services = vec![(0x0501, "Telemadrid HD".to_string(), 0x19, 7), (0x0510, "Onda Madrid".to_string(), 0x02, 0)];
+        let m = sim_content(&dir, 38, 0x0460, &services).expect("generated");
+        assert_eq!(m.len() % ts::PKT, 0);
+        let count = |pid: u16| m.chunks_exact(ts::PKT).filter(|p| u16::from_be_bytes([p[1] & 0x1f, p[2]]) == pid).count();
+        assert!(count(0x101) > 100, "TV video missing");
+        assert!(count(0x102) > 100, "TV audio missing");
+        assert!(count(0x112) > 100, "radio audio missing");
+        assert_eq!(count(0x111), 0, "radio service must have no video");
+        assert!(count(0) > 100, "tables (PAT) must repeat");
+        // second call reuses the cached file
+        assert!(dir.join("sim_tv_ch38.ts").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

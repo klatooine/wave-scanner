@@ -1,5 +1,40 @@
 # wave-scanner — changes
 
+## 28 Nov, morning: TV in the simulator, and every page restyled
+
+- **"TV doesn't work" was the simulator.** The last test ran with `--sim`, and the simulator's
+  TV channels only carried channel lists, with no picture or sound. The real TV code hasn't
+  changed. Now, when ffmpeg is installed, every simulated TV channel shows a test card with a
+  tone, and simulated radio channels (RNE, Onda Madrid) play a tone. Each multiplex is made once
+  (a few seconds) and cached.
+- **Simulator signals no longer mix with real ones.** In simulator mode, found signals and
+  learned station names are kept in `wave-scanner-data/simulator/`. Switching the simulator
+  on or off in Settings swaps the lists.
+- **The remaining pages are restyled** to match Spectrum, Scan and Inspect: sentence-case
+  labels, segmented mode buttons, cyan primary and outlined red stop buttons, and quieter
+  tables. Radio gets band shortcuts (FM, walkie-talkies, aircraft, air emergency, marine 16,
+  ham 2 m, ISS) and a large monospaced frequency. The ADS-B map and radar are unchanged.
+
+## 28 Nov: new interface
+
+- **New look.** Dark neutral surfaces, one cyan accent, Inter for text and JetBrains Mono for
+  numbers (both bundled under the SIL Open Font License, see `assets/fonts`). Pages are tabs
+  along the top; the running mode, its clock and Stop sit top right.
+- **Signals list, always on the right.** Everything Scan, Spectrum, the radio scanner and HUNT
+  find goes here. Search, filter by type and minimum SNR, ★ favourites (kept across restarts),
+  and ◆ "likely interesting" (rare, bursty or decoded; never broadcasts, phone or TV). On
+  Radio, ADS-B, Satellites, ISM, Data and TV it shows only that section's signals ("Show all"
+  to see everything). Click a row to go there; ↗ opens it in Inspect.
+- **Spectrum** has band shortcuts (FM, walkie-talkies, aircraft voice, marine, ham 2 m,
+  sensors) and a slim "selected signal" strip; the full analysis moved to Inspect.
+- **Scan** combines "Find signals" (the whole-range discover pass) and "Panorama" (band sweep).
+- **Inspect**, a full view of one signal: fine-tune in 10 Hz to 12.5 kHz steps, centre on the
+  peak (or follow it automatically), listen as WFM/NFM/AM, measurements, a close-up spectrum you
+  can click to move, envelope / frequency / IQ views, RDS, **every decoder at once** (ACARS,
+  AIS, APRS, POCSAG, DMR) and the raw bits as hex, binary or text. Notes and favourites are
+  saved with the signal. `wave-scanner gui --page inspect --freq 131.725` opens it directly.
+- Fixed: the simulator could crash debug builds (integer overflow), which broke two tests.
+
 ## 27 Nov, night: hearing walkie-talkies and planes
 
 - **Why you heard nobody:** the scanner tuned one channel at a time, about 4 per second. The

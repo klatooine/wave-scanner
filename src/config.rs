@@ -77,6 +77,18 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Where found signals, learned station names and simulator files are kept: a separate
+    /// `simulator` folder in simulator mode, so simulated signals never mix with real ones.
+    pub fn store_dir(&self) -> PathBuf {
+        if self.simulate {
+            let d = self.data_dir.join("simulator");
+            let _ = std::fs::create_dir_all(&d);
+            d
+        } else {
+            self.data_dir.clone()
+        }
+    }
+
     pub fn path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))

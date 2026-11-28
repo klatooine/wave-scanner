@@ -177,7 +177,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
     }
     let mut s = ctx.shared.lock();
     s.discover = None;
-    s.discoveries.save(&ctx.cfg.data_dir);
+    s.discoveries.save(&ctx.cfg.store_dir());
     Ok(())
 }
 
@@ -217,7 +217,7 @@ mod run_tests {
         assert!(h.wait_for(60, |s| s.discover.as_ref().is_some_and(|d| d.pass >= 2)), "first pass never finished");
         h.finish().unwrap();
         assert!(h.shared.lock().discover.is_none(), "progress not cleared on stop");
-        let saved: Vec<Finding> = serde_json::from_str(&std::fs::read_to_string(h.dir.join("discoveries.json")).expect("not saved on stop")).unwrap();
+        let saved: Vec<Finding> = serde_json::from_str(&std::fs::read_to_string(h.dir.join("simulator").join("discoveries.json")).expect("not saved on stop (simulator runs save under simulator/)")).unwrap();
         let fm = saved.iter().find(|f| (f.freq - 98.0e6).abs() < 80e3).expect("98.0 MHz not found");
         assert!(fm.sources.iter().any(|s| s == "discover"));
         assert!(fm.kind.starts_with("FM broadcast"), "{}", fm.kind);

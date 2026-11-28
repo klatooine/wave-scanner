@@ -4,7 +4,6 @@
 use num_complex::Complex32;
 
 const RATE: f32 = 48_000.0;
-const KEEP: usize = 48_000 * 3;
 /// mean squared distance to the nearest level (in units of the level span) below which the eye counts as open
 const EYE_OPEN: f32 = 0.012;
 
@@ -28,15 +27,23 @@ impl ProbeResult {
     }
 }
 
-#[derive(Default)]
 pub struct Probe {
+    /// complex sample rate of what is pushed (48 kHz unless built with `with_rate`)
+    rate: f32,
     last: Complex32,
     /// instantaneous frequency (Hz) of samples above the power gate
     f: Vec<f32>,
     gate: f32,
 }
 
+impl Default for Probe {
+    fn default() -> Self { Self::with_rate(RATE) }
+}
+
 impl Probe {
+    pub fn with_rate(rate: f32) -> Self { Self { rate, last: Complex32::default(), f: vec![], gate: 0.0 } }
+
+    pub fn clear(&mut self) { self.f.clear(); }
     /// Feed 48 kHz complex samples. `gate` = linear power above which the signal counts as "on".
     pub fn push(&mut self, x: &[Complex32], gate: f32) {
         self.gate = gate;
@@ -44,18 +51,19 @@ impl Probe {
             let d = z * self.last.conj();
             self.last = z;
             if z.norm_sqr() > gate {
-                self.f.push(d.arg() * RATE / std::f32::consts::TAU);
+                self.f.push(d.arg() * self.rate / std::f32::consts::TAU);
             }
         }
-        if self.f.len() > KEEP {
-            let drop = self.f.len() - KEEP;
+        let keep = (self.rate * 3.0) as usize;
+        if self.f.len() > keep {
+            let drop = self.f.len() - keep;
             self.f.drain(..drop);
         }
     }
 
     pub fn analyze(&self, decoded: &str) -> ProbeResult {
-        let mut r = ProbeResult { active_s: self.f.len() as f32 / RATE, ..Default::default() };
-        if self.f.len() < 4_800 {
+        let mut r = ProbeResult { active_s: self.f.len() as f32 / self.rate, ..Default::default() };
+        if (self.f.len() as f32) < self.rate * 0.1 {
             r.kind = "too little signal".into();
             r.verdict = "The channel was only briefly active (or very weak) while we listened — not enough to analyse. It may be a short burst, an intermittent carrier, or an intermodulation product of a strong nearby signal.".into();
             return r;
@@ -96,7 +104,7 @@ impl Probe {
         let total = d.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / d.len() as f32;
         let cands = [512.0f32, 1200.0, 1600.0, 2400.0, 3600.0, 4800.0, 9600.0];
         let line = cands.iter().map(|&f| {
-            let w = std::f32::consts::TAU * f / RATE;
+            let w = std::f32::consts::TAU * f / self.rate;
             let (mut re, mut im) = (0f32, 0f32);
             for (i, v) in d.iter().enumerate() { let a = w * i as f32; re += (v - mean) * a.cos(); im += (v - mean) * a.sin(); }
             (f, (re * re + im * im) / (d.len() as f32).powi(2))
@@ -105,7 +113,7 @@ impl Probe {
         //    levels; analog audio (even a pure tone, whose histogram also has two peaks) does not
         let eye = |nl: usize, baud: f32| -> f32 {
             let lv: Vec<f32> = (0..nl).map(|k| lo + span * k as f32 / (nl - 1) as f32).collect();
-            let sps = RATE / baud;
+            let sps = self.rate / baud;
             (0..12).map(|ph| {
                 let mut t = ph as f32 * sps / 12.0;
                 let (mut err, mut n) = (0f32, 0f32);
@@ -126,7 +134,7 @@ impl Probe {
         }
         // raw bits at the estimated rate
         if let Some(b) = r.baud {
-            let sps = RATE / b;
+            let sps = self.rate / b;
             // align to the first crossing
             let start = (1..sm.len()).find(|&i| (sm[i - 1] - mid) * (sm[i] - mid) < 0.0).unwrap_or(0) as f32 + sps / 2.0;
             let mut bits: Vec<u8> = vec![];

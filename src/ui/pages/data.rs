@@ -2,20 +2,22 @@ use super::*;
 
 pub fn data(app: &mut App, ui: &mut egui::Ui) {
     use crate::modes::data::Proto;
-    widgets::header(ui, "07", "DIGITAL DATA DECODERS", "decode text & data that aircraft, ships, hams, pagers and digital radios transmit — all native, no external tools");
+    widgets::header(ui, "07", "Digital data decoders", "decode text & data that aircraft, ships, hams, pagers and digital radios transmit — all native, no external tools");
     let running = app.engine.is_running(ModeKind::Data);
     // protocol selector
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         for p in Proto::ALL {
             let sel = app.data.proto == p;
-            let b = egui::Button::new(RichText::new(format!(" {} ", p.name())).color(if sel { BG } else { GREEN }).size(14.0)).fill(if sel { GREEN } else { PANEL2 });
-            if ui.add_enabled(!running || sel, b).on_hover_text(p.what()).clicked() { app.data.proto = p; }
+            let r = ui.add_enabled_ui(!running || sel, |ui| seg(ui, sel, p.name())).inner;
+            if r.on_hover_text(p.what()).clicked() { app.data.proto = p; }
         }
     });
+    ui.add_space(6.0);
     let p = app.data.proto;
-    egui::Frame::new().fill(BG).stroke(egui::Stroke::new(1.0, GREEN_DARK)).inner_margin(6.0).show(ui, |ui| {
+    widgets::panel_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(format!("{} — {}", p.name(), p.what())).color(WHITE));
+        ui.label(RichText::new(format!("{}: {}", p.name(), p.what())).font(bold(14.0)));
         note(ui, p.hint());
     });
     ui.horizontal_wrapped(|ui| {
@@ -27,7 +29,7 @@ pub fn data(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.separator();
         if p == Proto::Hunt {
-            ui.label(RichText::new("BAND").color(GREEN_DIM));
+            ui.label(caps("BAND"));
             egui::ComboBox::from_id_salt("huntband").selected_text(format!("{:.3}–{:.3} MHz", app.data.band.0 / 1e6, app.data.band.1 / 1e6)).show_ui(ui, |ui| {
                 for (n, a, b) in crate::modes::data::HUNT_BANDS {
                     if ui.selectable_label(false, format!("{n}  ({a}–{b} MHz)")).clicked() { app.data.band = (a * 1e6, b * 1e6); }
@@ -37,9 +39,9 @@ pub fn data(app: &mut App, ui: &mut egui::Ui) {
             let ch = ui.add_enabled(!running, egui::DragValue::new(&mut a).range(24.0..=1766.0).speed(0.1).fixed_decimals(3).prefix("from ")).changed()
                 | ui.add_enabled(!running, egui::DragValue::new(&mut b).range(24.0..=1766.0).speed(0.1).fixed_decimals(3).prefix("to ")).changed();
             if ch { app.data.band = (a * 1e6, b * 1e6); }
-            hint(ui, "Hunting finds channels by energy, then listens ~3 s per MHz with the DMR and POCSAG decoders (longer where something decodes). Loops until you press STOP.");
+            hint(ui, "Hunting finds channels by energy, then listens ~3 s per MHz with the DMR and POCSAG decoders (longer where something decodes). Loops until you press Stop.");
         } else if matches!(p, Proto::Pocsag | Proto::Dmr) {
-            ui.label(RichText::new("FREQUENCY").color(GREEN_DIM));
+            ui.label(caps("FREQUENCY"));
             ui.add_enabled(!running, egui::DragValue::new(&mut app.data.custom_mhz).range(24.0..=1766.0).speed(0.0125).fixed_decimals(5).suffix(" MHz"));
             ui.add_enabled_ui(!running, |ui| { widgets::tune_slider(ui, "data", &mut app.data.custom_mhz, 1.0, 0.00625, 140.0); });
             if let Some(c) = app.spec.cursor {
@@ -83,7 +85,7 @@ pub fn data(app: &mut App, ui: &mut egui::Ui) {
             let max_chars = ((ui.available_width() - 270.0) / 7.3).max(20.0) as usize;
             egui::ScrollArea::vertical().id_salt("dmsgs").max_height(ui.available_height().max(260.0).min(520.0)).show(ui, |ui| {
                 egui::Grid::new("dm").striped(true).spacing(Vec2::new(8.0, 2.0)).show(ui, |ui| {
-                    for h in ["TIME", "PROTO", "FROM", "MESSAGE"] { ui.label(RichText::new(h).color(AMBER).size(11.0)); }
+                    for h in ["TIME", "PROTO", "FROM", "MESSAGE"] { ui.label(caps(h)); }
                     ui.end_row();
                     for (i, m) in msgs.iter().enumerate() {
                         if !f.is_empty() && !m.d.summary.to_lowercase().contains(&f) && !m.d.from.to_lowercase().contains(&f) { continue; }
@@ -138,7 +140,7 @@ pub fn data(app: &mut App, ui: &mut egui::Ui) {
             let max_chars = ((ui.available_width() - 400.0) / 7.3).max(12.0) as usize;
             egui::ScrollArea::vertical().id_salt("dents").max_height(520.0).show(ui, |ui| {
                 egui::Grid::new("de").striped(true).spacing(Vec2::new(8.0, 2.0)).show(ui, |ui| {
-                    for h in ["ID", "NAME", "MSGS", "DIST", "LAST", "LATEST"] { ui.label(RichText::new(h).color(AMBER).size(11.0)); }
+                    for h in ["ID", "NAME", "MSGS", "DIST", "LAST", "LATEST"] { ui.label(caps(h)); }
                     ui.end_row();
                     let mut ents = ents.clone();
                     ents.sort_by(|a, b| b.last.cmp(&a.last));
@@ -174,7 +176,7 @@ first {}", time::hms(&e.last), time::hms(&e.first)));
                     if let Some(d) = e.dist_km { kvg(ui, "distance", format!("{d:.1} km")); ui.end_row(); }
                 });
                 if let Some((la, lo)) = e.pos { ui.hyperlink_to("position on OpenStreetMap", format!("https://www.openstreetmap.org/?mlat={la}&mlon={lo}#map=12/{la}/{lo}")); }
-                ui.label(RichText::new("ITS MESSAGES").color(GREEN_DIM).size(11.0));
+                ui.label(caps("ITS MESSAGES"));
                 egui::ScrollArea::vertical().id_salt("entmsgs").max_height(220.0).show(ui, |ui| {
                     for m in msgs.iter().filter(|m| m.d.from == e.id).take(60) {
                         ui.horizontal_wrapped(|ui| {
@@ -207,7 +209,7 @@ pub(crate) fn hunt_panel(app: &mut App, ui: &mut egui::Ui) {
         });
         egui::ScrollArea::vertical().id_salt("hunt").max_height(300.0).show(ui, |ui| {
             egui::Grid::new("huntg").striped(true).spacing(Vec2::new(8.0, 2.0)).show(ui, |ui| {
-                for h in ["FREQUENCY", "SNR", "WIDTH", "TYPE", "DECODED", "SEEN"] { ui.label(RichText::new(h).color(AMBER).size(11.0)); }
+                for h in ["FREQUENCY", "SNR", "WIDTH", "TYPE", "DECODED", "SEEN"] { ui.label(caps(h)); }
                 ui.end_row();
                 for f in &found {
                     let key = (f.freq / 100.0).round() as u64;
@@ -264,7 +266,7 @@ pub(crate) fn hunt_panel(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         if !f.samples.is_empty() {
-            ui.label(RichText::new("DECODED HERE").color(GREEN_DIM).size(11.0));
+            ui.label(caps("DECODED HERE"));
             for l in f.samples.iter().rev().take(10) { ui.label(RichText::new(l).color(WHITE).size(11.5)); }
         }
         if !f.probe.bits.is_empty() {

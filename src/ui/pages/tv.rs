@@ -22,7 +22,7 @@ pub(crate) fn cnr_color(c: Option<f32>) -> Color32 {
 
 pub fn tv(app: &mut App, ui: &mut egui::Ui) {
     use crate::modes::tv::{Action, Params};
-    widgets::header(ui, "08", "DVB-T DIGITAL TV", "find the TV multiplexes you receive, list their channels and what's on now, and watch or record one");
+    widgets::header(ui, "08", "DVB-T digital TV", "find the TV multiplexes you receive, list their channels and what's on now, and watch or record one");
     let running = app.engine.is_running(ModeKind::Tv);
     let other = other_active(app, ModeKind::Tv);
     let (scanning, muxes, probe, live, playing, recording, player, viewing, converting) = {
@@ -31,10 +31,10 @@ pub fn tv(app: &mut App, ui: &mut egui::Ui) {
         (t.scanning, t.muxes.clone(), t.probe.clone(), t.live.clone(), t.playing, t.recording.clone(), t.player.clone(), t.viewing, t.converting.clone())
     };
     let watching = running && scanning.is_none() && live.is_some();
-    egui::Frame::new().fill(BG).stroke(egui::Stroke::new(1.0, GREEN_DARK)).inner_margin(6.0).show(ui, |ui| {
+    widgets::panel_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        note(ui, "Digital TV comes in multiplexes: one 8 MHz UHF channel carries 4–8 TV/radio channels. SCAN finds the ones your antenna receives (≈1 min). \
-Pick one to see its channels; WATCH plays it in mpv/ffplay/VLC, REC saves a .ts file. Runs the dongle's own DVB-T demodulator from userspace — no kernel driver or root needed.");
+        note(ui, "Digital TV comes in multiplexes: one 8 MHz UHF channel carries 4–8 TV/radio channels. Scan finds the ones your antenna receives (≈1 min). \
+Pick one to see its channels; Watch plays it here (↗ in mpv/ffplay/VLC), Rec saves a .ts file. Runs the dongle's own DVB-T demodulator from userspace — no kernel driver or root needed.");
         if player.is_none() && crate::modes::tv::find_player().is_none() {
             ui.label(RichText::new("no video player found: install mpv to watch (sudo pacman -S mpv). Scanning and recording work without it.").color(AMBER).size(11.0));
         }
@@ -42,20 +42,21 @@ Pick one to see its channels; WATCH plays it in mpv/ffplay/VLC, REC saves a .ts 
     ui.horizontal_wrapped(|ui| {
         let (from, to) = if app.tv.full { (21, 69) } else { (21, 48) };
         if running {
-            if ui.add(egui::Button::new(RichText::new("■ STOP").color(BG).strong().size(15.0)).fill(RED).min_size(Vec2::new(120.0, 30.0))).clicked() { app.engine.stop(); }
+            if let Some(false) = widgets::start_stop(ui, true, None) { app.engine.stop(); }
         }
-        let lbl = match other { Some(o) => format!("▶ SCAN UHF {from}–{to}  (stops {o})"), None => format!("▶ SCAN UHF {from}–{to}") };
-        let b = egui::Button::new(RichText::new(lbl).color(BG).strong().size(15.0)).fill(if other.is_some() { AMBER } else { GREEN }).min_size(Vec2::new(170.0, 30.0));
+        let lbl = match other { Some(o) => format!("▶  Scan UHF {from}–{to}  (stops {})", widgets::sentence_case(o)), None => format!("▶  Scan UHF {from}–{to}") };
+        let b = egui::Button::new(RichText::new(lbl).color(if other.is_some() { AMBER } else { ON_ACCENT }).font(bold(13.5)))
+            .fill(if other.is_some() { PANEL2 } else { CYAN }).stroke(egui::Stroke::new(1.0, if other.is_some() { AMBER } else { CYAN })).corner_radius(6.0).min_size(Vec2::new(0.0, 32.0));
         if ui.add_enabled(scanning.is_none(), b).clicked() {
             app.start(StartParams::Tv(Params { action: Action::Scan { from, to } }));
         }
         ui.checkbox(&mut app.tv.full, "full UHF 21–69");
         hint(ui, "Spain uses UHF 21–48 since the 700 MHz band went to 5G (2020). Tick to scan the full band (other countries / old maps).");
         ui.separator();
-        ui.label(RichText::new("CHANNEL").color(GREEN_DIM));
+        ui.label(caps("CHANNEL"));
         ui.add(egui::DragValue::new(&mut app.tv.ch).range(21..=69).prefix("UHF "));
         ui.label(RichText::new(format!("{:.0} MHz", crate::tv::rtl::uhf_hz(app.tv.ch) as f64 / 1e6)).color(GREEN_DIM));
-        if ui.button("TUNE").on_hover_text("stay on this channel and show live signal quality (good for aiming the antenna)").clicked() {
+        if ui.button("Tune").on_hover_text("stay on this channel and show live signal quality (good for aiming the antenna)").clicked() {
             app.tv.sel = Some(app.tv.ch);
             app.start(StartParams::Tv(Params { action: Action::Watch { ch: app.tv.ch, view: None, play: None, rec: None } }));
         }
@@ -92,10 +93,10 @@ Pick one to see its channels; WATCH plays it in mpv/ffplay/VLC, REC saves a .ts 
         widgets::panel_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                section(ui, &format!("▶ {}", name.0));
+                ui.label(RichText::new(format!("▶ {}", name.0)).font(bold(15.0)));
                 ui.label(RichText::new(&name.1).color(WHITE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("■ STOP").color(BG)).fill(RED)).clicked() { app.engine.send(Cmd::TvView(None)); }
+                    if ui.add(egui::Button::new(RichText::new("■ Stop").color(RED)).fill(DANGER_BG).stroke(egui::Stroke::new(1.0, RED))).clicked() { app.engine.send(Cmd::TvView(None)); }
                     if ui.small_button("↗ external").on_hover_text("open in mpv instead").clicked() { app.engine.send(Cmd::TvView(None)); app.engine.send(Cmd::TvPlay(Some(sid))); }
                     if ui.small_button(if app.tv.big { "smaller" } else { "bigger" }).clicked() { app.tv.big = !app.tv.big; }
                     if ui.add(egui::Slider::new(&mut app.tv.volume, 0.0..=2.0).show_value(false)).on_hover_text("volume").changed() { app.engine.send(Cmd::Volume(app.tv.volume)); }
@@ -126,8 +127,8 @@ Pick one to see its channels; WATCH plays it in mpv/ffplay/VLC, REC saves a .ts 
         widgets::panel_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                section(ui, &format!("LIVE · UHF {} · {:.0} MHz", l.ch, crate::tv::rtl::uhf_hz(l.ch) as f64 / 1e6));
-                let (txt, col) = if l.status.locked { ("● LOCKED", GREEN) } else if l.status.signal { ("◌ SIGNAL, SYNCING", AMBER) } else { ("○ NO SIGNAL", RED) };
+                section(ui, &format!("Live · UHF {} · {:.0} MHz", l.ch, crate::tv::rtl::uhf_hz(l.ch) as f64 / 1e6));
+                let (txt, col) = if l.status.locked { ("● Locked", OK) } else if l.status.signal { ("◌ Signal, syncing", AMBER) } else { ("○ No signal", RED) };
                 ui.label(RichText::new(txt).color(col).strong());
                 if let Some(p) = &l.status.params { ui.label(RichText::new(p).color(CYAN)); }
             });
@@ -165,10 +166,10 @@ Pick one to see its channels; WATCH plays it in mpv/ffplay/VLC, REC saves a .ts 
         let ui = &mut cols[0];
         widgets::panel_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section(ui, &format!("MULTIPLEXES ({})", muxes.len()));
-            if muxes.is_empty() { note(ui, "none yet — press SCAN"); }
+            section(ui, &format!("Multiplexes ({})", muxes.len()));
+            if muxes.is_empty() { note(ui, "None yet. Press Scan."); }
             egui::Grid::new("tvmux").striped(true).spacing(Vec2::new(10.0, 3.0)).show(ui, |ui| {
-                for h in ["CH", "MHz", "CNR", "NETWORK", "CH#", "SEEN"] { ui.label(RichText::new(h).color(AMBER).size(11.0)); }
+                for h in ["CH", "MHz", "CNR", "NETWORK", "CH#", "SEEN"] { ui.label(caps(h)); }
                 ui.end_row();
                 for m in muxes.values() {
                     let sel = app.tv.sel == Some(m.ch);
@@ -202,11 +203,11 @@ Pick one to see its channels; WATCH plays it in mpv/ffplay/VLC, REC saves a .ts 
         };
         widgets::panel_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section(ui, &format!("CHANNELS ON UHF {ch} ({})", svcs.len()));
-            if svcs.is_empty() { note(ui, "no channel list yet — SCAN or TUNE to this multiplex"); }
+            section(ui, &format!("Channels on UHF {ch} ({})", svcs.len()));
+            if svcs.is_empty() { note(ui, "No channel list yet. Scan, or Tune to this multiplex."); }
             let max_chars = ((ui.available_width() - 470.0) / 7.3).max(10.0) as usize;
             egui::Grid::new("tvsvc").striped(true).spacing(Vec2::new(8.0, 3.0)).show(ui, |ui| {
-                for h in ["#", "NAME", "TYPE", "NOW", ""] { ui.label(RichText::new(h).color(AMBER).size(11.0)); }
+                for h in ["#", "NAME", "TYPE", "NOW", ""] { ui.label(caps(h)); }
                 ui.end_row();
                 for s in &svcs {
                     ui.label(RichText::new(s.lcn.map(|l| l.to_string()).unwrap_or("·".into())).color(GREEN_DIM));
@@ -223,7 +224,7 @@ Pick one to see its channels; WATCH plays it in mpv/ffplay/VLC, REC saves a .ts 
                         let is_viewing = tuned_here && viewing == Some(s.id);
                         let is_playing = tuned_here && playing == Some(s.id);
                         let is_rec = tuned_here && recording.as_ref().map(|r| r.0) == Some(s.id);
-                        if ui.small_button(if is_viewing { "■ stop" } else { "▶ watch" }).on_hover_text("watch inside the app").clicked() {
+                        if ui.small_button(if is_viewing { "■ Stop" } else { "▶ Watch" }).on_hover_text("watch inside the app").clicked() {
                             if tuned_here { app.engine.send(Cmd::TvView(if is_viewing { None } else { Some(s.id) })); }
                             else { app.start(StartParams::Tv(Params { action: Action::Watch { ch, view: Some(s.id), play: None, rec: None } })); }
                         }
@@ -231,7 +232,7 @@ Pick one to see its channels; WATCH plays it in mpv/ffplay/VLC, REC saves a .ts 
                             if tuned_here { app.engine.send(Cmd::TvPlay(if is_playing { None } else { Some(s.id) })); }
                             else { app.start(StartParams::Tv(Params { action: Action::Watch { ch, view: None, play: Some(s.id), rec: None } })); }
                         }
-                        if ui.small_button(if is_rec { "■ rec" } else { "● rec" }).on_hover_text(format!("save to {}/tv/*.ts (plays in any player)", app.engine.cfg.data_dir.display())).clicked() {
+                        if ui.small_button(if is_rec { "■ Rec" } else { "● Rec" }).on_hover_text(format!("save to {}/tv/*.ts (plays in any player)", app.engine.cfg.data_dir.display())).clicked() {
                             if tuned_here { app.engine.send(Cmd::TvRecord(if is_rec { None } else { Some(s.id) })); }
                             else { app.start(StartParams::Tv(Params { action: Action::Watch { ch, view: None, play: None, rec: Some(s.id) } })); }
                         }

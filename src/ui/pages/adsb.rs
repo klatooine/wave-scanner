@@ -1,26 +1,26 @@
 use super::*;
 
 pub fn adsb(app: &mut App, ui: &mut egui::Ui) {
-    widgets::header(ui, "03", "ADS-B SKY SCANNER", "aircraft broadcast their identity, position, altitude and speed on 1090 MHz — decoded live");
+    widgets::header(ui, "03", "ADS-B sky scanner", "aircraft broadcast their identity, position, altitude and speed on 1090 MHz — decoded live");
     let running = app.engine.is_running(ModeKind::Adsb);
     ui.horizontal_wrapped(|ui| {
         if let Some(go) = widgets::start_stop(ui, running, other_active(app, ModeKind::Adsb)) {
             if go { app.start(StartParams::Adsb); } else { app.engine.stop(); }
         }
         ui.separator();
-        ui.label(RichText::new("RANGE").color(GREEN_DIM));
+        ui.label(caps("RANGE"));
         let mut persist = false;
         let r = ui.add(egui::Slider::new(&mut app.engine.cfg.adsb_max_range_km, 5.0..=450.0).logarithmic(true).fixed_decimals(0).suffix(" km"));
         persist |= r.drag_stopped() || (r.changed() && !r.dragged());
-        if ui.small_button("center on me").clicked() { app.radar_view = None; }
+        if ui.small_button("Centre on me").clicked() { app.radar_view = None; }
         if let Some(sel) = app.selected_plane {
-            if ui.small_button("center on selected").clicked() {
+            if ui.small_button("Centre on selected").clicked() {
                 let s = app.engine.shared.lock();
                 if let Some((Some(la), Some(lo))) = s.adsb.aircraft.get(&sel).map(|a| (a.lat, a.lon)) { app.radar_view = Some((la, lo)); }
             }
         }
         ui.separator();
-        persist |= ui.checkbox(&mut app.engine.cfg.map_enabled, "MAP").on_hover_text("vector basemap from OpenFreeMap (cached in ~/wave-scanner-data/tiles)").changed();
+        persist |= ui.checkbox(&mut app.engine.cfg.map_enabled, "Map").on_hover_text("vector basemap from OpenFreeMap (cached in ~/wave-scanner-data/tiles)").changed();
         ui.add_enabled_ui(app.engine.cfg.map_enabled, |ui| {
             let r = ui.add(egui::Slider::new(&mut app.engine.cfg.map_opacity, 0.05..=1.0).text("opacity").fixed_decimals(2));
             persist |= r.drag_stopped() || (r.changed() && !r.dragged());
@@ -40,7 +40,7 @@ pub fn adsb(app: &mut App, ui: &mut egui::Ui) {
         ui.separator();
         location_row(app, ui);
     });
-    egui::CollapsingHeader::new(RichText::new("OFFLINE DATA (map + aircraft database)").color(CYAN)).id_salt("offline").show(ui, |ui| offline_panel(app, ui));
+    egui::CollapsingHeader::new(RichText::new("Offline data (map and aircraft database)").color(CYAN)).id_salt("offline").show(ui, |ui| offline_panel(app, ui));
     let (planes_owned, stats) = {
         let s = app.engine.shared.lock();
         let st = &s.adsb;
@@ -111,7 +111,7 @@ pub(crate) fn aircraft_table(app: &mut App, ui: &mut egui::Ui, planes: &[&crate:
                 ("ALT ft", "altitude"), ("GS kt", "ground speed"), ("TRK", "track °"), ("V/S", "ft/min"), ("SQWK", "ATC code"),
                 ("DIST", "from you"), ("LAST SEEN", "local time — hover for UTC; kept 10 min"),
             ] {
-                ui.label(RichText::new(h).color(AMBER).size(11.0)).on_hover_text(tip);
+                ui.label(caps(h)).on_hover_text(tip);
             }
             ui.end_row();
             for a in planes {
@@ -254,7 +254,7 @@ pub(crate) fn icao_country(icao: u32) -> &'static str {
 pub(crate) fn location_row(app: &mut App, ui: &mut egui::Ui) {
     let c = &app.engine.cfg;
     let (mut la, mut lo, mut alt) = app.loc_edit.unwrap_or((c.station_lat, c.station_lon, c.station_alt_m));
-    ui.label(RichText::new("MY LOCATION").color(GREEN_DIM));
+    ui.label(caps("MY LOCATION"));
     let mut ch = ui.add(egui::DragValue::new(&mut la).range(-90.0..=90.0).speed(0.001).fixed_decimals(4).prefix("lat ")).changed();
     ch |= ui.add(egui::DragValue::new(&mut lo).range(-180.0..=180.0).speed(0.001).fixed_decimals(4).prefix("lon ")).changed();
     ch |= ui.add(egui::DragValue::new(&mut alt).range(-100.0..=5000.0).speed(1.0).fixed_decimals(0).prefix("alt ").suffix(" m")).changed();
@@ -264,7 +264,7 @@ pub(crate) fn location_row(app: &mut App, ui: &mut egui::Ui) {
     }
     hint(ui, "Your antenna position: used for distances/bearings, decoding positions of planes that send only half a position, and satellite pass predictions. Get it from any map app (right-click → coordinates). Drag the radar and press 'use map centre' to pick it on the map.");
     if let Some((la, lo, alt)) = app.loc_edit {
-        if ui.add(egui::Button::new(RichText::new("SAVE LOCATION").color(BG).strong()).fill(AMBER)).clicked() {
+        if ui.add(egui::Button::new(RichText::new("Save location").color(ON_ACCENT).strong()).fill(CYAN)).clicked() {
             for c in [&mut app.engine.cfg, &mut app.cfg_edit] { c.station_lat = la; c.station_lon = lo; c.station_alt_m = alt; }
             match app.engine.cfg.save() {
                 Ok(_) => crate::okay!("config", "station location set to {la:.4}, {lo:.4}, {alt:.0} m"),

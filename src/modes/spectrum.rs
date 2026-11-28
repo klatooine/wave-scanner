@@ -6,6 +6,7 @@ use crate::audio::{AudioOut, AUDIO_RATE};
 use crate::dsp::{DcBlock, Deemph, DecimReal, Resampler};
 use crate::dsp::{self, rds::RdsDecoder, Decim, FmDemod, Nco, Spectrum};
 use crate::sdr;
+use crate::decoders::Decoded;
 use crate::state::{Carrier, ModeKind, Shared};
 use anyhow::Result;
 use num_complex::Complex32;
@@ -161,6 +162,96 @@ fn update_carriers(s: &mut Shared, row: &[f32], center: f64, span: f64) {
     }
 }
 
+/// Everything Inspect runs on a picked (non-broadcast) signal: the blind FSK probe plus every
+/// native decoder at once ("try all"), on a ~50 kHz channel cut from the analyzer channel.
+struct Deep {
+    dec: Decim,
+    rate: f32,
+    probe: dsp::probe::Probe,
+    decs: Vec<(&'static str, Box<dyn FnMut(&[Complex32], &mut Vec<Decoded>) + Send>)>,
+    powers: std::collections::VecDeque<f32>,
+    buf: Vec<Complex32>,
+    out: Vec<Decoded>,
+    hits: Vec<(&'static str, u32)>,
+    last: Instant,
+}
+
+impl Deep {
+    fn new(in_rate: f64) -> Self {
+        let rate = (in_rate / 5.0) as f32;
+        use crate::decoders::*;
+        let mut acars = acars::AcarsDecoder::new(rate);
+        let mut ais = ais::AisDecoder::new(rate);
+        let mut aprs = aprs::AprsDecoder::new(rate);
+        let mut pocsag = pocsag::PocsagDecoder::new(rate);
+        let mut dmr = dmr::DmrDecoder::new(rate);
+        Self {
+            dec: Decim::new(5, (12_500.0 / in_rate) as f32, 95),
+            rate,
+            probe: dsp::probe::Probe::with_rate(rate),
+            decs: vec![
+                ("ACARS", Box::new(move |x: &[Complex32], o: &mut Vec<Decoded>| acars.process(x, o))),
+                ("AIS", Box::new(move |x: &[Complex32], o: &mut Vec<Decoded>| ais.process(x, o))),
+                ("APRS", Box::new(move |x: &[Complex32], o: &mut Vec<Decoded>| aprs.process(x, o))),
+                ("POCSAG", Box::new(move |x: &[Complex32], o: &mut Vec<Decoded>| pocsag.process(x, o))),
+                ("DMR", Box::new(move |x: &[Complex32], o: &mut Vec<Decoded>| dmr.process(x, o))),
+            ],
+            powers: Default::default(),
+            buf: vec![],
+            out: vec![],
+            hits: vec![],
+            last: Instant::now(),
+        }
+    }
+
+    fn feed(&mut self, ch: &[Complex32], freq: f64, ctx: &Ctx, snapshot: (f64, f32, f32)) {
+        self.buf.clear();
+        self.dec.process(ch, &mut self.buf);
+        if self.buf.is_empty() { return; }
+        // analyse only while the signal is on (same gate as HUNT)
+        let pw = self.buf.iter().map(|z| z.norm_sqr()).sum::<f32>() / self.buf.len() as f32;
+        self.powers.push_back(pw);
+        if self.powers.len() > 400 { self.powers.pop_front(); }
+        let mut q: Vec<f32> = self.powers.iter().cloned().collect();
+        q.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let (quiet, loud) = (q[q.len() / 5], q[q.len() * 9 / 10]);
+        let gate = if loud > quiet * 8.0 { quiet * 4.0 } else { 0.0 };
+        self.probe.push(&self.buf, gate);
+        for (name, d) in self.decs.iter_mut() {
+            let before = self.out.len();
+            d(&self.buf, &mut self.out);
+            let n = (self.out.len() - before) as u32;
+            if n > 0 {
+                match self.hits.iter_mut().find(|h| h.0 == *name) { Some(h) => h.1 += n, None => self.hits.push((name, n)) }
+            }
+        }
+        let fresh: Vec<Decoded> = self.out.drain(..).collect();
+        if fresh.is_empty() && self.last.elapsed() < Duration::from_millis(1000) { return; }
+        let decoded = self.hits.iter().map(|h| h.0).collect::<Vec<_>>().join("+");
+        let res = (self.last.elapsed() >= Duration::from_millis(1000)).then(|| { self.last = Instant::now(); self.probe.analyze(&decoded) });
+        let mut s = ctx.shared.lock();
+        let (bw, peak, snr) = snapshot;
+        for d in &fresh {
+            crate::okay!("inspect", "{} on {:.5} MHz: {} {}", d.proto, freq / 1e6, d.from, d.summary);
+        }
+        // label the saved signal with the decoder that matched most (2+ hits: one can be a fluke)
+        if let Some(best) = self.hits.iter().filter(|h| h.1 >= 2).max_by_key(|h| h.1) {
+            if !fresh.is_empty() { s.discoveries.record(freq, bw, peak, snr, "inspect", &format!("{} (decoded)", best.0)); }
+        }
+        let a = &mut s.analyzer;
+        for d in fresh {
+            let fields = d.fields.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("  ·  ");
+            a.decoded.push(crate::state::InspectMsg { at: chrono::Local::now().format("%H:%M:%S").to_string(), proto: d.proto, from: d.from, summary: d.summary, fields });
+        }
+        let n = a.decoded.len();
+        if n > 200 { a.decoded.drain(..n - 200); }
+        a.decoder_hits = self.hits.clone();
+        a.decoding = true;
+        a.probe_rate = self.rate;
+        if let Some(r) = res { a.probe = Some(r); }
+    }
+}
+
 /// One channel under inspection.
 struct Analyzer {
     freq: f64,
@@ -178,6 +269,7 @@ struct Analyzer {
     bw20: f64,
     wfm: bool,
     listener: Option<Listener>,
+    deep: Option<Deep>,
 }
 
 impl Analyzer {
@@ -200,6 +292,7 @@ impl Analyzer {
             bw20: 0.0,
             wfm: (87.5e6..108.0e6).contains(&freq),
             listener: None,
+            deep: None,
         }
     }
 
@@ -214,7 +307,7 @@ impl Analyzer {
         else { Demod::Nfm }
     }
 
-    fn feed(&mut self, iq: &[Complex32], ctx: &Ctx, listen: Listen, volume: f32, audio: Option<&AudioOut>) {
+    fn feed(&mut self, iq: &[Complex32], ctx: &Ctx, listen: Listen, volume: f32, audio: Option<&AudioOut>, deep: bool) {
         let mut x = iq.to_vec();
         self.nco.mix(&mut x);
         let mut ch = Vec::new();
@@ -236,6 +329,14 @@ impl Analyzer {
             }
         }
         self.zoom.feed(&ch);
+        // Inspect: probe + try-all decoders (not for broadcast FM, which has RDS instead)
+        if deep && !self.wfm && self.bw20 > 0.0 {
+            let snap = { let s = ctx.shared.lock(); (self.bw20, s.analyzer.peak_db, s.analyzer.snr_db) };
+            let rate = self.rate;
+            self.deep.get_or_insert_with(|| Deep::new(rate)).feed(&ch, self.freq, ctx, snap);
+        } else {
+            self.deep = None;
+        }
         if self.wfm {
             self.fm.process(&ch, &mut self.mpx);
             self.rds.process(&self.mpx);
@@ -273,7 +374,8 @@ impl Analyzer {
         let bw20 = peak_bw(&zoom, pi, 20.0, bin).min(self.rate);
         let bw6 = peak_bw(&zoom, pi, 6.0, bin).min(self.rate);
         self.bw20 = bw20;
-        if bw20 > 100_000.0 { self.wfm = true; }
+        // broadcast FM: by band, or anything this wide (re-evaluated, so a start-up glitch can't stick)
+        self.wfm = (87.5e6..108.0e6).contains(&self.freq) || (bw20 > 100_000.0 && pv - floor > 10.0);
         let snr = pv - floor;
         // time-domain statistics on the narrow channel
         let h = &self.hist;
@@ -300,7 +402,7 @@ impl Analyzer {
         let rds = (self.wfm && (self.rds.info.synced || self.rds.info.groups > 0)).then(|| self.rds.info.clone());
         let mut s = ctx.shared.lock();
         if let Some(name) = rds.as_ref().and_then(|r| r.label()) {
-            s.learn_station(self.freq, &name, &ctx.cfg.data_dir);
+            s.learn_station(self.freq, &name, &ctx.cfg.store_dir());
             let f = self.freq;
             if let Some(c) = s.carriers.iter_mut().find(|c| (c.freq - f).abs() < 60_000.0) { c.label = Some(name); }
         } else if snr > 10.0 {
@@ -393,8 +495,24 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
                 }
                 Cmd::Gain(g) => src.set_gain(g)?,
                 Cmd::Inspect(f) => {
+                    let fine = matches!((&an, f, manual), (Some(a), Some(nf), Some(_)) if (a.freq - nf).abs() < 30_000.0);
                     manual = f;
-                    an = f.map(|f| Analyzer::new(f, center, p.rate));
+                    if fine {
+                        // fine-tune: move the existing analyzer, keep its decoders and audio
+                        let a = an.as_mut().unwrap();
+                        a.freq = f.unwrap();
+                        a.retarget(center);
+                        a.hist.clear();
+                        if let Some(d) = a.deep.as_mut() { d.probe.clear(); }
+                    } else {
+                        an = f.map(|f| Analyzer::new(f, center, p.rate));
+                        let mut s = ctx.shared.lock();
+                        let a = &mut s.analyzer;
+                        a.decoded.clear();
+                        a.decoder_hits.clear();
+                        a.probe = None;
+                        a.decoding = false;
+                    }
                     if f.is_none() {
                         // closing the analyzer also silences it
                         audio = None;
@@ -459,7 +577,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
             if (a.freq - center).abs() < p.rate as f64 / 2.0 {
                 // audio only for a signal the user picked, never for auto-ID targets
                 let l = if manual.is_some() { listen } else { Listen::Off };
-                a.feed(&buf, &ctx, l, volume, audio.as_ref());
+                a.feed(&buf, &ctx, l, volume, audio.as_ref(), manual.is_some());
             }
         }
         if let Some(row) = spec.take_db() {

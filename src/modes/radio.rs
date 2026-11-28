@@ -152,7 +152,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
         if chain.demod == Demod::Wfm {
             if rds.info.groups > 0 { s.radio.rds = Some(rds.info.clone()); }
             s.radio.stereo = rds.stereo;
-            if let Some(n) = rds.info.label() { s.learn_station(freq, &n, &ctx.cfg.data_dir); }
+            if let Some(n) = rds.info.label() { s.learn_station(freq, &n, &ctx.cfg.store_dir()); }
         } else {
             s.radio.rds = None;
             s.radio.stereo = false;
@@ -548,7 +548,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
         if chain.demod == Demod::Wfm {
             if rds.info.groups > 0 { s.radio.rds = Some(rds.info.clone()); }
             s.radio.stereo = rds.stereo;
-            if let Some(n) = rds.info.label() { s.learn_station(freq, &n, &ctx.cfg.data_dir); }
+            if let Some(n) = rds.info.label() { s.learn_station(freq, &n, &ctx.cfg.store_dir()); }
         } else {
             s.radio.rds = None;
             s.radio.stereo = false;

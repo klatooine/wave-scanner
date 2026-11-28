@@ -37,9 +37,9 @@ pub struct Engine {
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         let mut sh = Shared::default();
-        sh.load_stations(&cfg.data_dir);
+        sh.load_stations(&cfg.store_dir());
         sh.tv.load(&cfg.data_dir);
-        sh.discoveries.load(&cfg.data_dir);
+        sh.discoveries.load(&cfg.store_dir());
         let e = Self {
             shared: Arc::new(Mutex::new(sh)),
             orbit: Arc::new(Mutex::new(OrbitState::default())),
@@ -151,7 +151,7 @@ impl Engine {
 
     /// Housekeeping, call regularly: reap crashed workers, auto-arm pass capture, refresh passes.
     pub fn tick(&mut self) {
-        self.shared.lock().discoveries.autosave(&self.cfg.data_dir);
+        self.shared.lock().discoveries.autosave(&self.cfg.store_dir());
         if let Some(w) = &self.worker {
             if w.handle.as_ref().map(|h| h.is_finished()).unwrap_or(true) {
                 self.worker = None;
@@ -193,7 +193,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.shared.lock().discoveries.save(&self.cfg.data_dir);
+        self.shared.lock().discoveries.save(&self.cfg.store_dir());
         self.stop();
     }
 }

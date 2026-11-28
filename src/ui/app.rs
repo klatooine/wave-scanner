@@ -13,6 +13,10 @@ use std::time::Instant;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Spectrum,
+    /// whole-range scan (DISCOVER) + band sweep panorama
+    Scan,
+    /// one signal, full analysis (opened from the signal list or the spectrum)
+    Inspect,
     Sweep,
     Adsb,
     Weather,
@@ -28,7 +32,7 @@ pub enum Page {
 impl Page {
     pub fn mode(self) -> Option<ModeKind> {
         Some(match self {
-            Page::Spectrum => ModeKind::Spectrum,
+            Page::Spectrum | Page::Inspect => ModeKind::Spectrum,
             Page::Sweep => ModeKind::Sweep,
             Page::Adsb => ModeKind::Adsb,
             Page::Weather => ModeKind::Weather,
@@ -42,7 +46,7 @@ impl Page {
     pub fn of(m: ModeKind) -> Page {
         match m {
             ModeKind::Spectrum => Page::Spectrum,
-            ModeKind::Sweep => Page::Sweep,
+            ModeKind::Sweep => Page::Scan,
             ModeKind::Adsb => Page::Adsb,
             ModeKind::Weather => Page::Weather,
             ModeKind::Radio => Page::Radio,
@@ -51,19 +55,33 @@ impl Page {
             ModeKind::Tv => Page::Tv,
         }
     }
-    const NAV: [(Page, &'static str, &'static str, &'static str); 11] = [
-        (Page::Spectrum, "01", "SPECTRUM", "live FFT + waterfall"),
-        (Page::Sweep, "02", "BAND SWEEP", "wide range survey"),
-        (Page::Adsb, "03", "ADS-B SKY", "aircraft @ 1090 MHz"),
-        (Page::Weather, "04", "METEOR SAT", "LRPT weather images"),
-        (Page::Radio, "05", "RADIO RX", "FM / AM / NFM + scan"),
-        (Page::Ism, "06", "ISM SENSORS", "433/868 MHz devices"),
-        (Page::Data, "07", "DIGITAL DATA", "ACARS·AIS·APRS·POCSAG·DMR"),
-        (Page::Tv, "08", "DVB-T TV", "digital TV channels"),
-        (Page::Logs, "09", "LOGS", "event console"),
-        (Page::Settings, "10", "SETTINGS", "device & station"),
-        (Page::Docs, "11", "DOCS", "radio 101 & how it works"),
+    /// top-bar tabs: (page, label, tooltip)
+    pub const NAV: [(Page, &'static str, &'static str); 11] = [
+        (Page::Spectrum, "Spectrum", "live spectrum + waterfall, click a signal to inspect it"),
+        (Page::Scan, "Scan", "scan the whole range and keep everything above the noise"),
+        (Page::Radio, "Radio", "listen: FM / AM / NFM, channel scanner, recordings"),
+        (Page::Adsb, "ADS-B", "aircraft on 1090 MHz, with the map"),
+        (Page::Weather, "Satellites", "Meteor LRPT weather images"),
+        (Page::Ism, "ISM", "433 / 868 MHz sensors and remotes"),
+        (Page::Data, "Data", "ACARS · AIS · APRS · POCSAG · DMR"),
+        (Page::Tv, "TV", "DVB-T digital TV"),
+        (Page::Logs, "Logs", "event console"),
+        (Page::Settings, "Settings", "device, station, storage"),
+        (Page::Docs, "Help", "radio 101 and how this app works"),
     ];
+    /// The signal-list section this page filters to (None = show everything).
+    pub fn section(self) -> Option<crate::ui::signals::Section> {
+        use crate::ui::signals::Section;
+        Some(match self {
+            Page::Radio => Section::Voice,
+            Page::Adsb => Section::Adsb,
+            Page::Weather => Section::Satellite,
+            Page::Ism => Section::Ism,
+            Page::Data => Section::Data,
+            Page::Tv => Section::Tv,
+            _ => return None,
+        })
+    }
 }
 
 pub struct DiscForm { pub tab: u8, pub range: (f64, f64), pub dwell_ms: u64, pub thr: f32, pub filter: String, pub fav_only: bool, pub sort: u8, pub sel: Option<f64>, pub confirm_refresh: bool, pub note_edit: String }
@@ -76,8 +94,12 @@ pub struct DataForm { pub sel_hunt: Option<u64>, pub sel_entity: Option<String>,
 pub struct TvForm { pub big: bool, pub bands: Vec<f32>, pub peaks: Vec<f32>, pub full: bool, pub ch: u32, pub sel: Option<u32>, pub tex: Option<egui::TextureHandle>, pub seq: u64, pub volume: f32 }
 pub struct LogForm { pub filter: String, pub min_level: usize, pub autoscroll: bool }
 
+pub struct InspectForm { pub step_hz: f64, pub auto_centre: bool, pub tab: u8, pub hex_mode: u8, pub last_centre: Option<Instant>, pub came_from: Page }
+
 pub struct App {
     pub engine: Engine,
+    pub signals: crate::ui::signals::ListState,
+    pub insp: InspectForm,
     pub page: Page,
     pub spec: SpecForm,
     pub sweep: SweepForm,
@@ -133,9 +155,11 @@ impl App {
         let lookups = crate::modes::adsb_info::Lookups::new(cfg.subdir("adsbdb"));
         let acdb = crate::modes::acdb::DbHandle::start(cfg.data_dir.clone());
         engine.shared.lock().weather.images = wx_images;
-        crate::okay!("init", "wave-scanner ready — pick a mode on the left, then press START");
+        crate::okay!("init", "wave-scanner ready — pick a page at the top, then press Start");
         Self {
             engine,
+            signals: Default::default(),
+            insp: InspectForm { step_hz: 100.0, auto_centre: false, tab: 0, hex_mode: 0, last_centre: None, came_from: Page::Spectrum },
             page: Page::Spectrum,
             spec: SpecForm { center_mhz: 98.0, rate: 2_048_000, fft: 2048, db_min: -80.0, db_max: -10.0, cursor: None, listen: crate::modes::Listen::Auto, volume: 0.7 },
             sweep: SweepForm { start_mhz: 88.0, end_mhz: 108.0, bin_khz: 10.0, interval: 0.0 },
@@ -171,11 +195,22 @@ impl App {
     }
 
     /// CLI helper: open a page by name and optionally start its mode with the form defaults.
-    pub fn open(&mut self, page: Option<&str>, start: bool) {
+    pub fn open(&mut self, page: Option<&str>, start: bool, freq_mhz: Option<f64>) {
+        if let Some(f) = freq_mhz {
+            self.spec.center_mhz = f;
+            self.radio.freq_mhz = f;
+            self.radio.demod = crate::ui::signals::demod_for(f * 1e6, 0.0);
+        }
+        if page.map(|p| p.eq_ignore_ascii_case("inspect")).unwrap_or(false) {
+            let f = freq_mhz.unwrap_or(self.spec.center_mhz);
+            crate::ui::signals::open_inspect(self, f * 1e6);
+            return;
+        }
         let Some(name) = page else { return };
         self.page = match name.to_lowercase().as_str() {
             "spectrum" => Page::Spectrum,
             "sweep" => Page::Sweep,
+            "scan" | "discover" => Page::Scan,
             "adsb" | "ads-b" | "sky" => Page::Adsb,
             "meteor" | "weather" | "sat" => Page::Weather,
             "radio" => Page::Radio,
@@ -207,108 +242,77 @@ impl App {
         self.engine.start(p);
     }
 
-    fn nav(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.label(RichText::new(" MODES").color(GREEN_DIM).size(11.0));
-        let active = self.engine.active_kind();
-        for (i, (page, code, name, sub)) in Page::NAV.iter().enumerate() {
-            if i == 8 {
-                ui.add_space(8.0);
-                ui.label(RichText::new(" SYSTEM").color(GREEN_DIM).size(11.0));
-            }
-            let selected = self.page == *page;
-            let is_active = page.mode().is_some() && page.mode() == active;
-            let blink = (self.t0.elapsed().as_secs_f32() * 2.0) as u32 % 2 == 0;
-            let marker = if is_active { if blink { "●" } else { "○" } } else if selected { "▸" } else { " " };
-            let col = if selected { BG } else if is_active { AMBER } else { GREEN };
-            let fill = if selected { GREEN } else { Color32::TRANSPARENT };
-            let txt = RichText::new(format!("{marker} {code} {name:<12}")).color(col).size(13.5);
-            let resp = ui.add_sized(Vec2::new(ui.available_width(), 26.0), egui::Button::new(txt).fill(fill).stroke(egui::Stroke::new(1.0, if selected { GREEN } else { GREEN_DARK })));
-            let resp = resp.on_hover_text(format!("{sub}  [F{}]", i + 1));
-            if resp.clicked() {
-                self.page = *page;
-            }
-            ui.label(RichText::new(format!("      {sub}")).color(if selected { GREEN_DIM } else { GREEN_DARK }).size(10.0));
-        }
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+    /// Top bar: app name, page tabs, what is running, stop.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let (r, p) = ui.allocate_painter(Vec2::new(22.0, 22.0), egui::Sense::hover());
+            let c = r.rect;
+            let pts: Vec<egui::Pos2> = [(0.0, 0.5), (0.13, 0.5), (0.25, 0.22), (0.45, 0.78), (0.6, 0.35), (0.72, 0.5), (1.0, 0.5)]
+                .iter().map(|(x, y)| egui::pos2(c.left() + x * c.width(), c.top() + y * c.height())).collect();
+            p.add(egui::Shape::line(pts, egui::Stroke::new(2.0, CYAN)));
             ui.add_space(6.0);
-            let src = if self.engine.cfg.simulate { RichText::new(" SRC: SIMULATOR").color(MAGENTA) } else { RichText::new(" SRC: RTL-SDR").color(GREEN_DIM) };
-            ui.label(src.size(11.0));
-            ui.label(RichText::new(format!(" QTH {:.3} {:.3}", self.engine.cfg.station_lat, self.engine.cfg.station_lon)).color(GREEN_DARK).size(10.5));
-            ui.label(RichText::new(" 1 antenna = 1 mode").color(GREEN_DARK).size(10.5));
-        });
-    }
-
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let t = self.t0.elapsed().as_secs_f32();
-            let glitch = ["▓▒░", "▒░▓", "░▓▒"][(t * 3.0) as usize % 3];
-            ui.label(RichText::new(format!("{glitch} WAVE//SCANNER")).color(GREEN).size(18.0).strong());
-            ui.label(RichText::new("v0.1  rtl-sdr multi-mode receiver").color(GREEN_DIM).size(11.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let now = chrono::Utc::now();
-                ui.label(RichText::new(super::time::hms(&now)).color(CYAN).size(15.0)).on_hover_text(super::time::utc_tip(&now));
-                if self.engine.cfg.simulate {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(" SIM ").color(BG).background_color(MAGENTA).strong());
-                    ui.add_space(8.0);
+            ui.label(RichText::new("wave-scanner").font(bold(14.0)).color(GREEN));
+            ui.add_space(18.0);
+            let active = self.engine.active_kind();
+            for (i, (page, name, tip)) in Page::NAV.iter().enumerate() {
+                let sel = self.page == *page || (self.page == Page::Inspect && *page == Page::Spectrum) || (self.page == Page::Sweep && *page == Page::Scan);
+                let running = page.mode().is_some() && page.mode() == active || (*page == Page::Scan && self.engine.shared.lock().discover.is_some());
+                let txt = RichText::new(*name).size(13.5).color(if sel { GREEN } else { GREEN_DIM });
+                let resp = ui.add(egui::Button::new(txt).frame(false).min_size(Vec2::new(0.0, 40.0)))
+                    .on_hover_text(format!("{tip}  [F{}]", i + 1));
+                if sel {
+                    let r = resp.rect;
+                    ui.painter().line_segment([egui::pos2(r.left() + 4.0, r.bottom() - 1.0), egui::pos2(r.right() - 4.0, r.bottom() - 1.0)], egui::Stroke::new(2.0, CYAN));
                 }
-                if let Some(e) = self.engine.shared.lock().last_error.clone() {
-                    ui.label(RichText::new(format!("[!] {}", truncate(&e, 70))).color(RED)).on_hover_text(e);
+                if running {
+                    ui.painter().circle_filled(egui::pos2(resp.rect.right() - 2.0, resp.rect.top() + 11.0), 3.0, OK);
+                }
+                if resp.clicked() { self.page = *page; }
+                ui.add_space(8.0);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if let Some(k) = self.engine.active_kind() {
+                    let b = egui::Button::new(RichText::new("■  Stop").color(RED).font(bold(13.0))).fill(Color32::TRANSPARENT).stroke(egui::Stroke::new(1.0, RED)).corner_radius(6.0);
+                    if ui.add(b).on_hover_text("stop the receiver").clicked() {
+                        if k == ModeKind::Weather { self.engine.armed = None; }
+                        self.engine.stop();
+                    }
+                    let up = self.engine.shared.lock().active.as_ref().map(|a| a.started.elapsed().as_secs()).unwrap_or(0);
+                    let r = ui.add(egui::Label::new(RichText::new(format!("● {} {:02}:{:02}:{:02}", widgets::sentence_case(k.name()), up / 3600, up / 60 % 60, up % 60)).font(mono(12.0)).color(OK)).sense(egui::Sense::click()));
+                    if r.on_hover_text("go to it").clicked() { self.page = Page::of(k); }
+                } else {
+                    ui.label(RichText::new("idle · dongle free").font(mono(12.0)).color(GREEN_DIM));
+                }
+                if self.engine.cfg.simulate {
+                    ui.label(RichText::new(" SIMULATOR ").color(BG).background_color(MAGENTA).font(bold(11.0)));
                 }
             });
         });
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let (active, row) = {
-            let s = self.engine.shared.lock();
-            (s.active.clone(), s.spectrum.row.clone())
-        };
+        let active = self.engine.shared.lock().active.clone();
         ui.horizontal_centered(|ui| {
-            match &active {
-                Some(a) => {
-                    let blink = (self.t0.elapsed().as_secs_f32() * 2.0) as u32 % 2 == 0;
-                    ui.label(RichText::new(format!(" {} {} ", if blink { "●" } else { "○" }, a.kind.name())).color(BG).background_color(AMBER).strong());
-                    let up = a.started.elapsed().as_secs();
-                    ui.label(RichText::new(format!("RUN {:02}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60)).color(GREEN));
-                    ui.label(RichText::new("│").color(GREEN_DARK));
-                    ui.label(RichText::new(widgets::fmt_freq(a.center_hz)).color(CYAN));
-                    let rate = if a.kind == ModeKind::Sweep || (a.kind == ModeKind::Tv && a.sample_rate > 9e6) { format!("span {:.1} MHz", a.sample_rate / 1e6) } else { format!("{:.3} Msps", a.sample_rate / 1e6) };
-                    ui.label(RichText::new(rate).color(GREEN_DIM));
-                    ui.label(RichText::new(&a.detail).color(GREEN_DIM));
-                }
-                None => {
-                    if self.engine.active_kind().is_some() {
-                        ui.label(RichText::new(" ◌ STARTING… ").color(BG).background_color(GREEN_DIM));
-                    } else {
-                        ui.label(RichText::new(" ○ IDLE ").color(GREEN).background_color(GREEN_DARK));
-                        ui.label(RichText::new("dongle free").color(GREEN_DIM));
-                    }
-                }
+            ui.spacing_mut().item_spacing.x = 14.0;
+            if let Some(a) = &active {
+                ui.label(RichText::new(widgets::fmt_freq(a.center_hz)).font(mono(11.5)).color(GREEN_DIM));
+                let rate = if a.kind == ModeKind::Sweep || (a.kind == ModeKind::Tv && a.sample_rate > 9e6) { format!("span {:.1} MHz", a.sample_rate / 1e6) } else { format!("{:.3} MS/s", a.sample_rate / 1e6) };
+                ui.label(RichText::new(rate).font(mono(11.5)).color(GREEN_DIM));
+                if !a.detail.is_empty() { ui.label(RichText::new(truncate(&a.detail, 60)).size(11.5).color(GREEN_DIM)); }
             }
-            ui.label(RichText::new("│").color(GREEN_DARK));
-            let sp = widgets::sparkline(ui, &row, Vec2::new(240.0, 22.0)).on_hover_text("live spectrum of the active mode — click to open it");
-            if sp.clicked() {
-                if let Some(k) = self.engine.active_kind() { self.page = Page::of(k); }
+            if let Some(e) = self.engine.shared.lock().last_error.clone() {
+                ui.label(RichText::new(format!("⚠ {}", truncate(&e, 70))).size(11.5).color(RED)).on_hover_text(e);
             }
-            ui.label(RichText::new("│").color(GREEN_DARK));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(k) = self.engine.active_kind() {
-                    if ui.add(egui::Button::new(RichText::new("⇢ GO TO ACTIVE").color(BG).strong()).fill(GREEN)).clicked() {
-                        self.page = Page::of(k);
-                    }
-                    if ui.add(egui::Button::new(RichText::new("■").color(BG)).fill(RED)).on_hover_text("stop active mode").clicked() {
-                        if k == ModeKind::Weather { self.engine.armed = None; }
-                        self.engine.stop();
-                    }
-                }
+                let now = chrono::Utc::now();
+                ui.label(RichText::new(super::time::hms(&now)).font(mono(11.5)).color(GREEN_DIM)).on_hover_text(super::time::utc_tip(&now));
                 if let Some(l) = crate::log::last() {
-                    let col = level_color(l.level);
                     let w = ui.available_width();
-                    let max = ((w / 7.5) as usize).saturating_sub(12);
-                    let resp = ui.add(egui::Label::new(RichText::new(truncate(&format!("{} {}: {}", l.time, l.source, l.msg), max)).color(col)).sense(egui::Sense::click()));
-                    if resp.on_hover_text("open LOGS").clicked() { self.page = Page::Logs; }
+                    let max = ((w / 6.5) as usize).saturating_sub(12);
+                    let resp = ui.add(egui::Label::new(RichText::new(truncate(&format!("{} {}: {}", l.time, l.source, l.msg), max)).size(11.5).color(level_color(l.level))).sense(egui::Sense::click()));
+                    if resp.on_hover_text("open Logs").clicked() { self.page = Page::Logs; }
                 }
             });
         });
@@ -343,7 +347,7 @@ impl App {
     }
 
     fn hotkeys(&mut self, ctx: &egui::Context) {
-        let keys = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10];
+        let keys = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11];
         ctx.input(|i| {
             for (k, (p, ..)) in keys.iter().zip(Page::NAV.iter()) {
                 if i.key_pressed(*k) { self.page = *p; }
@@ -354,7 +358,7 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let dir = self.engine.cfg_data_dir();
+        let dir = self.engine.cfg.store_dir();
         self.engine.shared.lock().discoveries.save(&dir);
     }
 
@@ -364,22 +368,29 @@ impl eframe::App for App {
         self.hotkeys(&ctx);
         self.update_textures(&ctx);
         egui::Panel::top("hdr")
-            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10, 6)).stroke(egui::Stroke::new(1.0, GREEN_DARK)))
-            .show(ui, |ui| self.header(ui));
+            .exact_size(48.0)
+            .frame(egui::Frame::new().fill(Color32::from_rgb(14, 17, 23)).inner_margin(egui::Margin::symmetric(16, 0)).stroke(egui::Stroke::new(1.0, GRID)))
+            .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status")
-            .exact_size(36.0)
-            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(8, 4)).stroke(egui::Stroke::new(1.0, GREEN_DIM)))
+            .exact_size(26.0)
+            .frame(egui::Frame::new().fill(Color32::from_rgb(14, 17, 23)).inner_margin(egui::Margin::symmetric(16, 2)).stroke(egui::Stroke::new(1.0, GRID)))
             .show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("nav")
-            .exact_size(220.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(8, 4)).stroke(egui::Stroke::new(1.0, GREEN_DARK)))
-            .show(ui, |ui| self.nav(ui));
-        let central = egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(12.0))
+        // the signal list is always there (except on the full-width help page)
+        if self.page != Page::Docs {
+            egui::Panel::right("signals")
+                .default_size(360.0)
+                .size_range(300.0..=520.0)
+                .resizable(true)
+                .frame(egui::Frame::new().fill(Color32::from_rgb(14, 17, 23)).inner_margin(egui::Margin::symmetric(14, 12)).stroke(egui::Stroke::new(1.0, GRID)))
+                .show(ui, |ui| super::signals::panel(self, ui));
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(20, 14)))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
                     Page::Spectrum => super::pages::spectrum(self, ui),
+                    Page::Scan => super::pages::scan(self, ui),
+                    Page::Inspect => super::pages::inspect(self, ui),
                     Page::Sweep => super::pages::sweep(self, ui),
                     Page::Adsb => super::pages::adsb(self, ui),
                     Page::Weather => super::pages::weather(self, ui),
@@ -392,15 +403,6 @@ impl eframe::App for App {
                     Page::Docs => super::pages::docs(self, ui),
                 });
             });
-        if self.engine.cfg.scanlines && !(self.page == Page::Tv && self.engine.shared.lock().tv.viewing.is_some()) {
-            let r = central.response.rect;
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("scanlines")));
-            let mut y = r.top();
-            while y < r.bottom() {
-                p.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], egui::Stroke::new(1.0, Color32::from_black_alpha(38)));
-                y += 3.0;
-            }
-        }
         // a TV picture on screen needs a repaint per frame (25 fps → poll at ~60 Hz)
         let tv_on = self.page == Page::Tv && self.engine.shared.lock().tv.viewing.is_some();
         ctx.request_repaint_after(std::time::Duration::from_millis(if tv_on { 16 } else if self.engine.active_kind().is_some() { 40 } else { 250 }));

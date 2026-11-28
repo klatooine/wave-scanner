@@ -1,82 +1,73 @@
 use super::*;
 
 pub fn spectrum(app: &mut App, ui: &mut egui::Ui) {
-    widgets::header(ui, "01", "SPECTRUM ANALYSER", "see every signal in a 1–2.5 MHz slice; click one (or INSPECT) to analyse and identify it");
     let discovering = app.engine.shared.lock().discover.is_some();
-    let n_found = app.engine.shared.lock().discoveries.items.len();
-    ui.horizontal(|ui| {
-        for (i, t) in [(0u8, "LIVE".to_string()), (1, format!("DISCOVER · {n_found} found"))] {
-            let sel = app.disc.tab == i;
-            if ui.add(egui::Button::new(RichText::new(&t).color(if sel { BG } else { GREEN }).strong()).fill(if sel { GREEN } else { BG })).clicked() { app.disc.tab = i; }
-        }
-        if discovering && app.disc.tab == 0 { ui.label(RichText::new("● discover running").color(AMBER)); }
-    });
-    ui.add_space(4.0);
-    if app.disc.tab == 1 {
-        discover_page(app, ui);
-        return;
-    }
     let running = app.engine.is_running(ModeKind::Spectrum) && !discovering;
-    ui.horizontal_wrapped(|ui| {
-        if let Some(go) = widgets::start_stop(ui, running, other_active(app, ModeKind::Spectrum)) {
-            if go {
-                app.start(StartParams::Spectrum(modes::spectrum::Params { center_hz: app.spec.center_mhz * 1e6, rate: app.spec.rate, fft: app.spec.fft, inspect: app.spec.cursor, auto_id: app.auto_id, listen: app.spec.listen, volume: app.spec.volume }));
-            } else {
-                app.engine.stop();
-            }
-        }
-        ui.separator();
-        ui.label(RichText::new("CENTER").color(GREEN_DIM));
-        let r = ui.add(egui::DragValue::new(&mut app.spec.center_mhz).range(24.0..=1766.0).speed(0.05).fixed_decimals(4).suffix(" MHz"));
-        let k = widgets::tune_slider(ui, "spec", &mut app.spec.center_mhz, (app.spec.rate as f64 / 1e6).max(1.0), 0.01, 160.0);
-        if (r.changed() || k) && running { app.engine.send(Cmd::Tune(app.spec.center_mhz * 1e6)); }
-        let groups = vec![
-            ("BROADCAST", vec![("FM radio", 98.0, ()), ("FM radio (upper)", 104.0, ()), ("DAB digital radio", 195.9, ())]),
-            ("AVIATION", vec![("Airband voice", 127.0, ()), ("ADS-B transponders", 1090.0, ())]),
-            ("SATELLITE", vec![("Weather sats (Meteor)", 137.5, ()), ("2 m / ISS", 145.8, ())]),
-            ("UTILITY", vec![("Marine VHF", 156.8, ()), ("PMR446 walkie-talkies", 446.1, ()), ("ISM 433", 433.92, ()), ("ISM 868", 868.3, ())]),
-        ];
-        if let Some((f, _)) = preset_menu(ui, "spec_presets", &groups) {
-            app.spec.center_mhz = f;
-            if running { app.engine.send(Cmd::Tune(f * 1e6)); }
-        }
-        ui.label(RichText::new(band_name(app.spec.center_mhz * 1e6)).color(GREEN_DIM).size(11.0));
-        ui.separator();
-        listen_selector(app, ui);
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(!running, |ui| {
-            ui.label(RichText::new("SPAN").color(GREEN_DIM));
-            egui::ComboBox::from_id_salt("rate").selected_text(format!("{:.2} MHz", app.spec.rate as f64 / 1e6)).show_ui(ui, |ui| {
-                for r in [1_024_000, 1_536_000, 2_048_000, 2_400_000, 2_560_000] {
-                    ui.selectable_value(&mut app.spec.rate, r, format!("{:.2} MHz", r as f64 / 1e6));
-                }
-            });
-            ui.label(RichText::new("DETAIL").color(GREEN_DIM));
-            egui::ComboBox::from_id_salt("fft").selected_text(format!("FFT {}", app.spec.fft)).show_ui(ui, |ui| {
-                for n in [512, 1024, 2048, 4096, 8192] { ui.selectable_value(&mut app.spec.fft, n, format!("FFT {n}")); }
+    // tuning bar
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 18.0;
+        ui.vertical(|ui| {
+            ui.label(caps("Center"));
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::DragValue::new(&mut app.spec.center_mhz).range(24.0..=1766.0).speed(0.01).fixed_decimals(4)
+                    .custom_formatter(|v, _| format!("{v:.4}"))).on_hover_text("drag or type; scroll on the spectrum below to move it");
+                ui.label(RichText::new("MHz").color(GREEN_DIM));
+                ui.label(pill(band_name(app.spec.center_mhz * 1e6)));
+                if r.changed() && running { app.engine.send(Cmd::Tune(app.spec.center_mhz * 1e6)); }
             });
         });
-        hint(ui, "SPAN = how much spectrum you see at once. FFT = frequency resolution (bigger = finer, slower). Set both before START.");
-        ui.label(RichText::new("dB").color(GREEN_DIM));
-        ui.add(egui::DragValue::new(&mut app.spec.db_min).range(-140.0..=0.0).prefix("min "));
-        ui.add(egui::DragValue::new(&mut app.spec.db_max).range(-120.0..=20.0).prefix("max "));
-        if ui.small_button("auto").on_hover_text("fit colours/scale to the current signals").clicked() {
-            let s = app.engine.shared.lock();
-            let f = crate::dsp::noise_floor(&s.spectrum.row);
-            let m = s.spectrum.row.iter().cloned().fold(f32::MIN, f32::max);
-            drop(s);
-            if f.is_finite() && m.is_finite() && m > f { app.spec.db_min = f - 8.0; app.spec.db_max = m + 5.0; app.wf_rev = 0; }
-        }
-        ui.separator();
-        gain_row(app, ui);
+        ui.vertical(|ui| {
+            ui.label(caps("Span"));
+            ui.add_enabled_ui(!running, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for r in [1_024_000u32, 1_536_000, 2_048_000, 2_400_000] {
+                        if seg(ui, app.spec.rate == r, &format!("{:.1}", r as f64 / 1e6)).on_hover_text("MHz shown at once (set before Start)").clicked() { app.spec.rate = r; }
+                    }
+                });
+            });
+        });
+        ui.vertical(|ui| {
+            ui.label(caps("Resolution"));
+            ui.add_enabled_ui(!running, |ui| {
+                egui::ComboBox::from_id_salt("fft").selected_text(RichText::new(format!("{:.2} kHz", app.spec.rate as f64 / app.spec.fft as f64 / 1e3)).font(mono(12.5))).width(90.0).show_ui(ui, |ui| {
+                    for n in [512, 1024, 2048, 4096, 8192] { ui.selectable_value(&mut app.spec.fft, n, format!("{:.2} kHz (FFT {n})", app.spec.rate as f64 / n as f64 / 1e3)); }
+                });
+            });
+        });
+        ui.vertical(|ui| {
+            ui.label(caps("Gain"));
+            gain_row(app, ui);
+        });
+        ui.vertical(|ui| {
+            ui.label(caps(" "));
+            if let Some(go) = widgets::start_stop(ui, running, other_active(app, ModeKind::Spectrum)) {
+                if go {
+                    app.start(StartParams::Spectrum(modes::spectrum::Params { center_hz: app.spec.center_mhz * 1e6, rate: app.spec.rate, fft: app.spec.fft, inspect: app.spec.cursor, auto_id: app.auto_id, listen: app.spec.listen, volume: app.spec.volume }));
+                } else {
+                    app.engine.stop();
+                }
+            }
+        });
     });
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if let Some(f) = band_shortcuts(ui, app.spec.center_mhz, &SPECTRUM_BANDS) {
+            app.spec.center_mhz = f;
+            app.spec.cursor = None;
+            if running { app.engine.send(Cmd::Tune(f * 1e6)); app.engine.send(Cmd::Inspect(None)); }
+        }
+        ui.add_space(16.0);
+        ui.label(caps("Audio"));
+        listen_selector(app, ui);
+    });
+    ui.add_space(10.0);
     let (row, center, span, mine) = {
         let s = app.engine.shared.lock();
         (s.spectrum.row.clone(), s.spectrum.center_hz, s.spectrum.span_hz, s.active.as_ref().map(|a| a.kind) == Some(ModeKind::Spectrum))
     };
     if !mine && !row.is_empty() {
-        note(ui, &format!("showing the live spectrum of the active mode ({})", app.engine.active_kind().map(|k| k.name()).unwrap_or("-")));
+        note(ui, &format!("Showing the live spectrum of {} (the receiver is busy there).", widgets::sentence_case(app.engine.active_kind().map(|k| k.name()).unwrap_or("-"))));
     }
     let (carriers, an) = {
         let s = app.engine.shared.lock();
@@ -84,9 +75,9 @@ pub fn spectrum(app: &mut App, ui: &mut egui::Ui) {
     };
     let mut markers: Vec<(f64, Color32)> = carriers.iter()
         .filter(|c| c.last_seen_i.elapsed().as_secs() < 3)
-        .map(|c| (c.freq, Color32::from_rgba_unmultiplied(255, 176, 0, 60))).collect();
-    if let Some(f) = an.freq.or(app.spec.cursor) { markers.push((f, MAGENTA)); }
-    let h = (ui.available_height() * 0.28).clamp(160.0, 320.0);
+        .map(|c| (c.freq, Color32::from_rgba_unmultiplied(242, 178, 76, 50))).collect();
+    if let Some(f) = an.freq.or(app.spec.cursor) { markers.push((f, CYAN)); }
+    let h = (ui.available_height() * 0.36).clamp(180.0, 340.0);
     if let Some(f) = widgets::spectrum(ui, &row, center, span, (app.spec.db_min, app.spec.db_max), h, &markers) {
         // inspect exactly where clicked; only snap onto a narrow signal a few kHz away
         let radius = (span / 400.0).min(6_000.0);
@@ -95,11 +86,66 @@ pub fn spectrum(app: &mut App, ui: &mut egui::Ui) {
         app.spec.cursor = Some(snap);
         app.engine.send(Cmd::Inspect(Some(snap)));
     }
-    widgets::waterfall(ui, &app.wf_tex, (h * 0.9).max(140.0));
-    ui.add_space(6.0);
-    ui.columns(2, |cols| {
-        carrier_table(app, &mut cols[0], &carriers, running);
-        analyzer_panel(app, &mut cols[1], &an, running);
+    widgets::waterfall(ui, &app.wf_tex, (h * 0.85).max(150.0));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Colour range").size(11.5).color(GREEN_DIM));
+        ui.add(egui::DragValue::new(&mut app.spec.db_min).range(-140.0..=0.0).suffix(" dB"));
+        ui.label(RichText::new("to").size(11.5).color(GREEN_DIM));
+        ui.add(egui::DragValue::new(&mut app.spec.db_max).range(-120.0..=20.0).suffix(" dB"));
+        if ui.small_button("Auto").on_hover_text("fit colours and scale to the current signals").clicked() {
+            let s = app.engine.shared.lock();
+            let f = crate::dsp::noise_floor(&s.spectrum.row);
+            let m = s.spectrum.row.iter().cloned().fold(f32::MIN, f32::max);
+            drop(s);
+            if f.is_finite() && m.is_finite() && m > f { app.spec.db_min = f - 8.0; app.spec.db_max = m + 5.0; app.wf_rev = 0; }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let autoid = ui.checkbox(&mut app.auto_id, "Auto-identify FM stations (RDS)").on_hover_text("cycles over the FM stations in view and reads their names");
+            if autoid.changed() { app.engine.send(Cmd::AutoId(app.auto_id)); }
+        });
+    });
+    ui.add_space(8.0);
+    selected_strip(app, ui, &an, running);
+}
+
+/// The compact "selected signal" bar under the waterfall; the full analysis is on Inspect.
+fn selected_strip(app: &mut App, ui: &mut egui::Ui, an: &crate::state::AnalyzerState, running: bool) {
+    widgets::panel_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let Some(f) = an.freq.or(app.spec.cursor) else {
+            note(ui, if running { "Click a signal on the spectrum (or a row in Signals) to select it." } else { "Press Start, then click a signal to select it." });
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.vertical(|ui| {
+                ui.label(caps("Selected"));
+                ui.label(RichText::new(format!("{:.4} MHz", f / 1e6)).font(mono(19.0)).color(WHITE));
+            });
+            ui.vertical(|ui| {
+                let name = an.rds.as_ref().and_then(|r| r.label()).unwrap_or_else(|| channel_info(f).unwrap_or_else(|| band_name(f).to_string()));
+                ui.label(RichText::new(name).font(bold(15.0)));
+                if an.freq.is_some() { ui.label(RichText::new(&an.guess).color(Color32::from_rgb(159, 221, 235))); }
+            });
+            if an.freq.is_some() {
+                ui.label(RichText::new(format!("BW {}   SNR {:.0} dB   peak {:.1}", fmt_bw(an.bw20_hz), an.snr_db, an.peak_db)).font(mono(12.0)).color(GREEN_DIM));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("↗  Inspect").font(bold(13.5)).color(Color32::from_rgb(6, 34, 42))).fill(CYAN).corner_radius(6.0).min_size(Vec2::new(0.0, 32.0))).clicked() {
+                    crate::ui::signals::open_inspect(app, f);
+                }
+                if let Some(d) = &an.listening {
+                    if ui.button(RichText::new(format!("■ Stop audio ({d})")).color(AMBER)).clicked() {
+                        app.spec.listen = crate::modes::Listen::Off;
+                        app.engine.send(Cmd::Listen(crate::modes::Listen::Off));
+                    }
+                }
+                if ui.button("Close").on_hover_text("deselect (stops audio)").clicked() {
+                    app.spec.cursor = None;
+                    app.engine.send(Cmd::Inspect(None));
+                }
+            });
+        });
     });
 }
 
@@ -119,7 +165,7 @@ pub(crate) fn carrier_table(app: &mut App, ui: &mut egui::Ui, carriers: &[crate:
         egui::ScrollArea::vertical().id_salt("carriers").max_height(360.0).show(ui, |ui| {
             egui::Grid::new("carr").striped(true).spacing(Vec2::new(8.0, 2.0)).show(ui, |ui| {
                 for (h, tip) in [("", ""), ("FREQUENCY", ""), ("IDENTITY", "RDS name or analyzer guess"), ("WIDTH", "bandwidth at -20 dB"), ("SNR", "dB above the noise floor"), ("LAST SEEN", "local time — hover for UTC"), ("", "")] {
-                    let r = ui.label(RichText::new(h).color(AMBER).size(11.0));
+                    let r = ui.label(caps(h));
                     if !tip.is_empty() { r.on_hover_text(tip); }
                 }
                 ui.end_row();
@@ -137,11 +183,11 @@ pub(crate) fn carrier_table(app: &mut App, ui: &mut egui::Ui, carriers: &[crate:
                     ui.label(RichText::new(if live { "now".into() } else { format!("{} · {}", time::hms(&c.last_seen).split(' ').next().unwrap_or(""), time::ago(&c.last_seen)) }).color(col).size(11.5))
                         .on_hover_text(format!("first seen {} ({})\nlast seen {}\nseen in {} frames", time::hms(&c.first_seen), time::utc_tip(&c.first_seen), time::utc_tip(&c.last_seen), c.hits));
                     ui.horizontal(|ui| {
-                        if ui.small_button("INSPECT").on_hover_text("open in the analyzer (Spectrum must be running and the signal in view)").clicked() {
+                        if ui.small_button("Inspect").on_hover_text("open in the analyzer (Spectrum must be running and the signal in view)").clicked() {
                             app.spec.cursor = Some(c.freq);
                             if running { app.engine.send(Cmd::Inspect(Some(c.freq))); }
                         }
-                        if ui.small_button("RADIO").on_hover_text("prefill RADIO RX with this frequency (does not start it)").clicked() {
+                        if ui.small_button("Radio").on_hover_text("prefill RADIO RX with this frequency (does not start it)").clicked() {
                             app.radio.freq_mhz = (c.freq / 1e6 * 1e4).round() / 1e4;
                             app.radio.demod = if c.bw_hz > 100e3 { Demod::Wfm } else if (118e6..137e6).contains(&c.freq) { Demod::Am } else { Demod::Nfm };
                             app.page = Page::Radio;
@@ -180,7 +226,7 @@ pub(crate) fn analyzer_panel(app: &mut App, ui: &mut egui::Ui, an: &crate::state
             Some(d) => {
                 ui.horizontal(|ui| {
                     widgets::meter(ui, "AUDIO", (an.audio_level * 2.5).clamp(0.0, 1.0), &format!("playing ({d})"), AMBER);
-                    if ui.add(egui::Button::new(RichText::new("■ STOP AUDIO").color(BG).strong()).fill(RED)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("■ Stop audio").color(RED)).fill(DANGER_BG).stroke(egui::Stroke::new(1.0, RED))).clicked() {
                         app.spec.listen = crate::modes::Listen::Off;
                         app.engine.send(Cmd::Listen(crate::modes::Listen::Off));
                     }
@@ -200,7 +246,7 @@ pub(crate) fn analyzer_panel(app: &mut App, ui: &mut egui::Ui, an: &crate::state
             rds_box(ui, r, an.stereo);
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("DECODE AS").color(GREEN_DIM).size(11.0));
+            ui.label(caps("DECODE AS"));
             use crate::modes::data::Proto;
             for p in [Proto::Dmr, Proto::Pocsag] {
                 if ui.small_button(p.name()).on_hover_text(format!("open DIGITAL DATA preset to {} on {:.4} MHz", p.name(), f / 1e6)).clicked() {
@@ -224,23 +270,24 @@ pub(crate) fn analyzer_panel(app: &mut App, ui: &mut egui::Ui, an: &crate::state
 
 pub(crate) fn listen_selector(app: &mut App, ui: &mut egui::Ui) {
     use crate::modes::Listen;
-    ui.label(RichText::new("LISTEN").color(GREEN_DIM));
-    for (l, name, tip) in [
-        (Listen::Off, "OFF", "silent — analyse only"),
-        (Listen::Auto, "AUTO", "click a signal to hear it; WFM/AM/NFM picked from the band and width"),
-        (Listen::Fixed(Demod::Wfm), "WFM", "broadcast FM"),
-        (Listen::Fixed(Demod::Nfm), "NFM", "narrow FM: walkie-talkies, marine, ham"),
-        (Listen::Fixed(Demod::Am), "AM", "airband voice"),
-    ] {
-        let sel = app.spec.listen == l;
-        let b = egui::Button::new(RichText::new(name).color(if sel { BG } else { GREEN }).size(12.0)).fill(if sel { if l == Listen::Off { GREEN_DIM } else { AMBER } } else { PANEL2 });
-        if ui.add(b).on_hover_text(tip).clicked() {
-            app.spec.listen = l;
-            app.engine.send(Cmd::Listen(l));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (l, name, tip) in [
+            (Listen::Off, "Off", "silent — analyse only"),
+            (Listen::Auto, "Auto", "WFM/AM/NFM picked from the band and width"),
+            (Listen::Fixed(Demod::Wfm), "WFM", "broadcast FM"),
+            (Listen::Fixed(Demod::Nfm), "NFM", "narrow FM: walkie-talkies, marine, ham, PMR"),
+            (Listen::Fixed(Demod::Am), "AM", "airband voice"),
+        ] {
+            if seg(ui, app.spec.listen == l, name).on_hover_text(tip).clicked() {
+                app.spec.listen = l;
+                app.engine.send(Cmd::Listen(l));
+            }
         }
-    }
-    let r = ui.add(egui::Slider::new(&mut app.spec.volume, 0.0..=2.0).show_value(false)).on_hover_text("volume");
-    if r.changed() { app.engine.send(Cmd::Volume(app.spec.volume)); }
+        ui.add_space(8.0);
+        let r = ui.add(egui::Slider::new(&mut app.spec.volume, 0.0..=2.0).show_value(false)).on_hover_text("volume");
+        if r.changed() { app.engine.send(Cmd::Volume(app.spec.volume)); }
+    });
 }
 
 pub(crate) fn fmt_bw(hz: f64) -> String {
@@ -248,14 +295,14 @@ pub(crate) fn fmt_bw(hz: f64) -> String {
 }
 
 pub(crate) fn rds_box(ui: &mut egui::Ui, r: &crate::dsp::rds::RdsInfo, stereo: bool) {
-    egui::Frame::new().fill(BG).stroke(egui::Stroke::new(1.0, CYAN)).inner_margin(6.0).show(ui, |ui| {
+    widgets::panel_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("RDS").color(BG).background_color(CYAN).strong());
+            ui.label(caps("RDS"));
             let name = r.ps.clone().unwrap_or_else(|| if r.ps_partial.trim().is_empty() { "receiving…".into() } else { format!("{}…", r.ps_partial) });
-            ui.label(RichText::new(name).color(CYAN).size(20.0).strong());
-            if stereo { ui.label(RichText::new(" STEREO ").color(BG).background_color(GREEN)); }
-            if r.tp { ui.label(RichText::new(" TP ").color(BG).background_color(AMBER)).on_hover_text("station carries traffic announcements"); }
+            ui.label(RichText::new(name).color(CYAN).font(bold(20.0)));
+            if stereo { ui.label(RichText::new(" stereo ").size(11.5).color(OK).background_color(PANEL)); }
+            if r.tp { ui.label(RichText::new(" traffic ").size(11.5).color(AMBER).background_color(PANEL)).on_hover_text("station carries traffic announcements"); }
         });
         if let Some(rt) = &r.radiotext { ui.label(RichText::new(rt).color(WHITE)); }
         ui.label(RichText::new(format!(
@@ -276,16 +323,13 @@ pub(crate) fn discover_page(app: &mut App, ui: &mut egui::Ui) {
     let other = other_active(app, ModeKind::Spectrum).or_else(|| if app.engine.is_running(ModeKind::Spectrum) && !running { Some("SPECTRUM") } else { None });
     widgets::panel_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        note(ui, "DISCOVER walks the whole range 2 MHz at a time, listens a moment at each step and saves every signal that stands out of the noise. \
-It loops until you stop it; each pass refreshes what is active. Findings are kept between sessions — mark the interesting ones as favourites (FAV): REFRESH clears the rest.");
+        note(ui, "Walks the whole range 2 MHz at a time, listens a moment at each step and saves every signal that stands out of the noise by at least the SNR below. \
+It loops until you stop it; each pass updates what is active. Signals are kept between sessions; star the ones you care about.");
         ui.horizontal_wrapped(|ui| {
-            if running {
-                if ui.add(egui::Button::new(RichText::new("■ STOP").color(BG).strong().size(15.0)).fill(RED).min_size(Vec2::new(110.0, 28.0))).clicked() { app.engine.stop(); }
-            } else {
-                let lbl = match other { Some(o) => format!("▶ DISCOVER  (stops {o})"), None => "▶ DISCOVER".into() };
-                if ui.add(egui::Button::new(RichText::new(lbl).color(BG).strong().size(15.0)).fill(if other.is_some() { AMBER } else { GREEN }).min_size(Vec2::new(150.0, 28.0))).clicked() {
+            if let Some(go) = widgets::start_stop(ui, running, other) {
+                if go {
                     app.start(StartParams::Discover(modes::discover::Params { start_hz: app.disc.range.0 * 1e6, end_hz: app.disc.range.1 * 1e6, dwell_ms: app.disc.dwell_ms, threshold_db: app.disc.thr }));
-                }
+                } else { app.engine.stop(); }
             }
             ui.separator();
             ui.add_enabled_ui(!running, |ui| {
@@ -294,9 +338,9 @@ It loops until you stop it; each pass refreshes what is active. Findings are kep
                 });
                 ui.add(egui::DragValue::new(&mut app.disc.range.0).range(24.0..=1760.0).speed(1.0).prefix("from "));
                 ui.add(egui::DragValue::new(&mut app.disc.range.1).range(25.0..=1766.0).speed(1.0).prefix("to "));
-                ui.label(RichText::new("LISTEN").color(GREEN_DIM));
+                ui.label(caps("Dwell"));
                 ui.add(egui::Slider::new(&mut app.disc.dwell_ms, 100..=2000).suffix(" ms").logarithmic(true)).on_hover_text("time at each 2 MHz step: longer catches more short bursts (walkies, data), but a pass takes longer");
-                ui.label(RichText::new("MIN").color(GREEN_DIM));
+                ui.label(caps("Keep if SNR ≥"));
                 ui.add(egui::Slider::new(&mut app.disc.thr, 6.0..=30.0).suffix(" dB")).on_hover_text("how far above the noise a signal must be to be saved");
             });
             let hops = ((app.disc.range.1 - app.disc.range.0) / 1.92).ceil();
@@ -334,7 +378,7 @@ It loops until you stop it; each pass refreshes what is active. Findings are kep
             if resp.clicked() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let f = d.start + ((pos.x - r.left()) / r.width()) as f64 * (d.end - d.start);
-                    app.disc.tab = 0;
+                    app.page = Page::Spectrum;
                     app.spec.center_mhz = (f / 1e5).round() / 10.0;
                     app.start(StartParams::Spectrum(modes::spectrum::Params { center_hz: app.spec.center_mhz * 1e6, rate: app.spec.rate, fft: app.spec.fft, inspect: None, auto_id: app.auto_id, listen: app.spec.listen, volume: app.spec.volume }));
                 }
@@ -342,8 +386,6 @@ It loops until you stop it; each pass refreshes what is active. Findings are kep
             note(ui, "bars = strongest signal (dB over noise) at each 2 MHz step of this pass; amber = very strong");
         }
     });
-    ui.add_space(6.0);
-    discoveries_panel(app, ui);
 }
 
 pub(crate) fn discoveries_panel(app: &mut App, ui: &mut egui::Ui) {
@@ -438,7 +480,7 @@ pub(crate) fn discoveries_panel(app: &mut App, ui: &mut egui::Ui) {
             kvg(ui, "found by", f.sources.join(", ")); ui.end_row();
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("NOTE").color(GREEN_DIM));
+            ui.label(caps("NOTE"));
             let r = ui.add(egui::TextEdit::singleline(&mut app.disc.note_edit).hint_text("e.g. taxi company, neighbour's weather station…").desired_width(320.0));
             if r.lost_focus() || ui.small_button("save note").clicked() {
                 let mut s = app.engine.shared.lock();

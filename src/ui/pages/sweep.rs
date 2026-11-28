@@ -1,7 +1,7 @@
 use super::*;
 
 pub fn sweep(app: &mut App, ui: &mut egui::Ui) {
-    widgets::header(ui, "02", "BAND SWEEP", "hops the tuner across a wide range and stitches a panorama — find where the activity is");
+    note(ui, "Hops the tuner across a wide range and stitches a panorama, to see where the activity is.");
     let running = app.engine.is_running(ModeKind::Sweep);
     ui.horizontal_wrapped(|ui| {
         if let Some(go) = widgets::start_stop(ui, running, other_active(app, ModeKind::Sweep)) {
@@ -28,7 +28,7 @@ pub fn sweep(app: &mut App, ui: &mut egui::Ui) {
         });
     });
     ui.horizontal(|ui| {
-        ui.label(RichText::new("REFRESH").color(GREEN_DIM));
+        ui.label(caps("REFRESH"));
         let r = ui.add(egui::Slider::new(&mut app.sweep.interval, 0.0..=30.0).step_by(0.5).custom_formatter(|v, _| if v == 0.0 { "continuous".into() } else { format!("every {v:.1} s") }));
         if r.changed() { app.engine.send(Cmd::Interval(app.sweep.interval)); }
         hint(ui, "Pause between sweeps. 'continuous' sweeps as fast as the dongle can retune (~70 ms per 1.9 MHz hop).");

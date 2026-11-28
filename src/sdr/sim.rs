@@ -290,7 +290,7 @@ impl IqSource for SimSource {
                 let (inst_f, env) = match o.st.kind {
                     Kind::Wfm { tone_seed } => {
                         let notes = [440.0, 523.3, 587.3, 659.3, 784.0, 880.0];
-                        let idx = ((t * 4.0) as u32 * 2654435761u32.wrapping_add(tone_seed)) % notes.len() as u32;
+                        let idx = ((t * 4.0) as u32).wrapping_mul(2654435761u32.wrapping_add(tone_seed)) % notes.len() as u32;
                         o.mod_phase = (o.mod_phase + TAU * notes[idx as usize] / sr) % TAU;
                         let pilot = (19_000.0 * td).fract() as f32;
                         let mut mpx = 0.6 * o.mod_phase.sin() + 0.09 * (TAU * pilot).cos();

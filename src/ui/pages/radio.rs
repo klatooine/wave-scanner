@@ -11,19 +11,20 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
         scan: scan.then(|| ScanCfg { start_hz: app.radio.scan_start * 1e6, end_hz: app.radio.scan_end * 1e6, step_hz: app.radio.scan_step_khz * 1e3, voice_only: app.radio.voice_only }),
     };
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         if let Some(go) = widgets::start_stop(ui, running, other_active(app, ModeKind::Radio)) {
             if go { app.start(StartParams::Radio(params(app, false))); } else { app.engine.stop(); }
         }
         ui.separator();
-        ui.label(RichText::new("MODE").color(GREEN_DIM));
+        ui.label(caps("MODE"));
+        ui.spacing_mut().item_spacing.x = 0.0;
         for (d, tip) in [(Demod::Wfm, "wide FM: broadcast radio (87.5–108 MHz)"), (Demod::Nfm, "narrow FM: walkie-talkies, marine, ham, taxis"), (Demod::Am, "AM: aircraft voice (118–137 MHz)")] {
-            let sel = app.radio.demod == d;
-            let b = egui::Button::new(RichText::new(format!(" {} ", d.name())).color(if sel { BG } else { GREEN }).size(14.0)).fill(if sel { GREEN } else { PANEL2 });
-            if ui.add(b).on_hover_text(tip).clicked() {
+            if seg(ui, app.radio.demod == d, d.name()).on_hover_text(tip).clicked() {
                 app.radio.demod = d;
                 app.engine.send(Cmd::Demod(d));
             }
         }
+        ui.spacing_mut().item_spacing.x = 8.0;
         ui.separator();
         let groups = vec![
             ("FM BROADCAST", vec![("FM 98.0", 98.0, Demod::Wfm), ("FM 104.5", 104.5, Demod::Wfm)]),
@@ -39,7 +40,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
         // learned stations
         let stations: Vec<(u64, String)> = app.engine.shared.lock().stations.iter().map(|(k, v)| (*k, v.clone())).collect();
         if !stations.is_empty() {
-            egui::ComboBox::from_id_salt("stations").selected_text(format!("STATIONS ({})", stations.len())).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("stations").selected_text(format!("Stations ({})", stations.len())).show_ui(ui, |ui| {
                 note(ui, "learned from RDS");
                 for (k, n) in &stations {
                     if ui.selectable_label(false, format!("{:>7.2}  {n}", *k as f64 / 1e3)).clicked() {
@@ -51,6 +52,14 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
             });
         }
     });
+    ui.add_space(6.0);
+    if let Some(f) = band_shortcuts(ui, app.radio.freq_mhz, &RADIO_BANDS) {
+        let d = crate::ui::signals::demod_for(f * 1e6, 0.0);
+        app.radio.freq_mhz = f;
+        if app.radio.demod != d { app.radio.demod = d; app.engine.send(Cmd::Demod(d)); }
+        if running { app.engine.send(Cmd::Tune(f * 1e6)); }
+    }
+    ui.add_space(6.0);
     let (rs, row, center, span, rds, stereo) = {
         let s = app.engine.shared.lock();
         (
@@ -90,7 +99,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
             let before = app.radio.freq_mhz;
             let span = (st * 50.0).clamp(0.1, 10.0);
             let k = ui.horizontal(|ui| {
-                ui.label(RichText::new("TUNE").color(GREEN_DIM));
+                ui.label(caps("TUNE"));
                 ui.label(RichText::new(format!("-{}", if span >= 1.0 { format!("{span:.0}M") } else { format!("{:.0}k", span * 1e3) })).color(GREEN_DARK).size(10.5));
                 let k = widgets::tune_slider(ui, "radio", &mut app.radio.freq_mhz, span, st, (ui.available_width() - 60.0).clamp(120.0, 460.0));
                 ui.label(RichText::new(format!("+{}", if span >= 1.0 { format!("{span:.0}M") } else { format!("{:.0}k", span * 1e3) })).color(GREEN_DARK).size(10.5));
@@ -100,10 +109,10 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
                 app.engine.send(Cmd::Tune(app.radio.freq_mhz * 1e6)); // pauses a running scan
             }
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:.4}", app.radio.freq_mhz)).size(42.0).color(if open && running { AMBER } else { GREEN }).strong());
+                ui.label(RichText::new(format!("{:.4}", app.radio.freq_mhz)).font(mono(40.0)).color(if open && running { AMBER } else { WHITE }));
                 ui.vertical(|ui| {
                     if let Some(n) = rds.as_ref().and_then(|r| r.ps.clone()).or(known.clone()) {
-                        ui.label(RichText::new(n).color(CYAN).size(22.0).strong());
+                        ui.label(RichText::new(n).color(CYAN).font(bold(20.0)));
                     }
                     ui.label(RichText::new(band_name(app.radio.freq_mhz * 1e6)).color(GREEN_DIM));
                     if let Some(ch) = channel_info(app.radio.freq_mhz * 1e6) { ui.label(RichText::new(ch).color(GREEN)); }
@@ -115,11 +124,11 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 match &rec {
                     Some((p, secs)) => {
-                        if ui.add(egui::Button::new(RichText::new("■ STOP REC").color(BG).strong()).fill(RED)).clicked() { app.engine.send(Cmd::Record(false)); }
+                        if ui.add(egui::Button::new(RichText::new("■ Stop rec").color(RED)).fill(DANGER_BG).stroke(egui::Stroke::new(1.0, RED))).clicked() { app.engine.send(Cmd::Record(false)); }
                         ui.label(RichText::new(format!("● {:02}:{:02}  {}", (*secs as u32) / 60, (*secs as u32) % 60, p.file_name().unwrap_or_default().to_string_lossy())).color(RED).size(11.5));
                     }
                     None => {
-                        if ui.add_enabled(running, egui::Button::new(RichText::new("● REC").color(RED))).on_hover_text(format!("record what you hear to a WAV file in {}/radio", app.engine.cfg.data_dir.display())).clicked() {
+                        if ui.add_enabled(running, egui::Button::new(RichText::new("● Rec").color(RED))).on_hover_text(format!("record what you hear to a WAV file in {}/radio", app.engine.cfg.data_dir.display())).clicked() {
                             app.engine.send(Cmd::Record(true));
                         }
                     }
@@ -135,7 +144,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
             });
             if running && !audio_ok { ui.label(RichText::new("[!] no audio device — meter only").color(RED)); }
             ui.horizontal(|ui| {
-                ui.label(RichText::new("SQUELCH").color(GREEN_DIM));
+                ui.label(caps("SQUELCH"));
                 if ui.add(egui::Slider::new(&mut app.radio.squelch, -90.0..=0.0).suffix(" dB")).changed() { app.engine.send(Cmd::Squelch(app.radio.squelch)); }
                 hint(ui, "Mutes audio unless the signal is stronger than this. Set it just above the noise so you only hear real transmissions.");
                 if ui.small_button("just above noise").clicked() { app.radio.squelch = sig + 3.0; app.engine.send(Cmd::Squelch(app.radio.squelch)); }
@@ -149,7 +158,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new("⚠ Gain is on Auto: the dongle's automatic gain lifts the noise to a loud, fixed level and buries weak voices. Use a fixed gain: about 40 dB for airband, walkie-talkies and ham, 0–10 dB for FM broadcast.").color(AMBER).size(12.0));
             }
             ui.horizontal(|ui| {
-                ui.label(RichText::new("VOLUME ").color(GREEN_DIM));
+                ui.label(caps("VOLUME"));
                 if ui.add(egui::Slider::new(&mut app.radio.volume, 0.0..=2.0)).changed() { app.engine.send(Cmd::Volume(app.radio.volume)); }
             });
             gain_row(app, ui);
@@ -180,7 +189,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
                 ui.add(egui::DragValue::new(&mut app.radio.scan_step_khz).range(1.0..=1000.0).prefix("step ").suffix(" kHz"));
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("ranges:").color(GREEN_DIM));
+                ui.label(caps("Ranges"));
                 for (n, a, b, s, d, tip) in [
                     ("airband", 118.0, 137.0, 25.0 / 3.0, Demod::Am, "aircraft and control towers (AM, 8.33 kHz channels: covers the old 25 kHz ones too)"),
                     ("military air", 225.0, 400.0, 25.0, Demod::Am, "military aircraft, UHF AM (often in the clear; military ground radio is encrypted)"),
@@ -201,7 +210,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
                     app.engine.shared.lock().radio.auto_record = auto_rec;
                 }
                 ui.checkbox(&mut app.radio.voice_only, "voice only").on_hover_text("stop only on analog voice: channels that analyse as digital (DMR, dPMR, data bursts) are skipped automatically. Applies when the scan starts.");
-                let txt = if running && scanning { "■ STOP SCAN" } else { "» SCAN" };
+                let txt = if running && scanning { "■ Stop scan" } else { "» Scan" };
                 if ui.button(RichText::new(txt).color(CYAN)).clicked() {
                     if running && scanning { app.engine.send(Cmd::Scan(None)); }
                     else if running { app.engine.send(Cmd::Scan(params(app, true).scan)); }
@@ -209,9 +218,9 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             if !(running && scanning) {
-                note(ui, "How it works: pick a range (or type from/to/step), press » SCAN. It checks about 1 MHz of channels at once (the whole airband in a few seconds) \
+                note(ui, "How it works: pick a range (or type from/to/step), press » Scan. It checks about 1 MHz of channels at once (the whole airband in a few seconds) \
 and STOPS by itself on any channel where someone transmits, so you hear them. When they stop talking it waits 1.5 s for a reply, then continues. \
-It loops until you press STOP SCAN. Everything it found is listed under ACTIVITY FOUND.");
+It loops until you press Stop scan. Everything it found is listed under Activity found, and in Signals on the right.");
             }
             if let (true, Some((a, b, st))) = (running && scanning, scan_range) {
                 let (status, thr, locked, paused) = { let s = app.engine.shared.lock(); (s.radio.scan_status.clone(), s.radio.scan_threshold, s.radio.lockouts.len(), s.radio.scan_paused) };
@@ -219,7 +228,7 @@ It loops until you press STOP SCAN. Everything it found is listed under ACTIVITY
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(if status.is_empty() { "starting…".to_string() } else { status }).color(if stopped { AMBER } else { CYAN }).strong());
                     if let Some(p) = paused {
-                        if ui.add(egui::Button::new(RichText::new("▶ RESUME").color(BG).strong()).fill(GREEN)).on_hover_text(format!("continue scanning from {:.4} MHz", p / 1e6)).clicked() {
+                        if ui.add(egui::Button::new(RichText::new("▶ Resume").color(ON_ACCENT).strong()).fill(CYAN)).on_hover_text(format!("continue scanning from {:.4} MHz", p / 1e6)).clicked() {
                             app.engine.send(Cmd::ScanResume);
                         }
                     }
@@ -248,7 +257,7 @@ It loops until you press STOP SCAN. Everything it found is listed under ACTIVITY
                 }
             }
             if !hits.is_empty() {
-                ui.label(RichText::new("ACTIVITY FOUND").color(GREEN_DIM).size(11.0));
+                ui.label(caps("ACTIVITY FOUND"));
                 egui::ScrollArea::vertical().id_salt("hits").max_height(110.0).show(ui, |ui| {
                     for (t, f, db) in hits.iter().take(40) {
                         ui.horizontal(|ui| {
@@ -270,7 +279,7 @@ It loops until you press STOP SCAN. Everything it found is listed under ACTIVITY
         widgets::panel_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                section(ui, "TRANSMISSION");
+                section(ui, "Transmission");
                 hint(ui, "Analog walkie-talkies (PMR446, hunting/business radios) send plain FM voice: you hear it directly. Many add a sub-audible CTCSS tone (\"privacy code\") — shown here. Digital radios (DMR, dPMR) sound like a buzz: their IDs are decoded below; the voice itself (AMBE codec) can't be decoded.");
             });
             let f = app.radio.freq_mhz * 1e6;
@@ -285,7 +294,7 @@ It loops until you press STOP SCAN. Everything it found is listed under ACTIVITY
             });
             if let Some(k) = &sk { ui.label(RichText::new(format!("analysis: {k}")).color(CYAN).size(11.5)); }
             ui.horizontal(|ui| {
-                ui.label(RichText::new("CTCSS").color(GREEN_DIM));
+                ui.label(caps("CTCSS"));
                 match ctcss {
                     Some(t) => {
                         let code = crate::dsp::ctcss::pmr_code(t).map(|c| format!("  =  walkie privacy code {c}")).unwrap_or_default();
@@ -311,7 +320,7 @@ It loops until you press STOP SCAN. Everything it found is listed under ACTIVITY
             app.radio.freq_mhz = f / 1e6;
             app.engine.send(Cmd::Tune(f)); // pauses a running scan; RESUME continues it
         }
-        note(ui, if scanning { "click the spectrum to tune exactly there — the scan pauses, RESUME continues where it was" } else { "click the spectrum to tune exactly there" });
+        note(ui, if scanning { "click the spectrum to tune exactly there — the scan pauses, Resume continues where it was" } else { "click the spectrum to tune exactly there" });
         widgets::waterfall(ui, &app.wf_tex, 120.0);
     }
 }

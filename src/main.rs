@@ -40,12 +40,15 @@ struct Cli {
 enum Command {
     /// Launch the graphical interface (default)
     Gui {
-        /// Open this page: spectrum, sweep, adsb, meteor, radio, ism, data, tv, logs, settings
+        /// Open this page: spectrum, scan, inspect, adsb, meteor, radio, ism, data, tv, logs, settings
         #[arg(long)]
         page: Option<String>,
         /// Immediately START the mode of that page
         #[arg(long)]
         start: bool,
+        /// Tune here first (MHz); with --page inspect opens Inspect on this signal
+        #[arg(long)]
+        freq: Option<f64>,
     },
     /// Headless ADS-B: print an aircraft table every 2 s
     Adsb {
@@ -126,8 +129,8 @@ fn main() -> anyhow::Result<()> {
     let _ = std::fs::create_dir_all(&cfg.data_dir);
     log::set_file(&cfg.data_dir.join("logs").join("latest.log"));
 
-    match cli.cmd.unwrap_or(Command::Gui { page: None, start: false }) {
-        Command::Gui { page, start } => {
+    match cli.cmd.unwrap_or(Command::Gui { page: None, start: false, freq: None }) {
+        Command::Gui { page, start, freq } => {
             let opts = eframe::NativeOptions {
                 viewport: eframe::egui::ViewportBuilder::default()
                     .with_title("WAVE//SCANNER")
@@ -136,7 +139,7 @@ fn main() -> anyhow::Result<()> {
                     .with_min_inner_size([1100.0, 700.0]),
                 ..Default::default()
             };
-            eframe::run_native("wave-scanner", opts, Box::new(move |cc| { let mut app = ui::app::App::new(cc, cfg); app.open(page.as_deref(), start); Ok(Box::new(app)) }))
+            eframe::run_native("wave-scanner", opts, Box::new(move |cc| { let mut app = ui::app::App::new(cc, cfg); app.open(page.as_deref(), start, freq); Ok(Box::new(app)) }))
                 .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
         }
         Command::Adsb { seconds } => {

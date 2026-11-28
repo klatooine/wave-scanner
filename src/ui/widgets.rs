@@ -13,13 +13,13 @@ pub fn fmt_freq(hz: f64) -> String {
 
 pub fn colormap(t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    // black → deep green → phosphor → amber → white
+    // ink → deep blue → cyan → white
     let stops: [(f32, [f32; 3]); 5] = [
-        (0.0, [0.0, 0.0, 0.0]),
-        (0.35, [0.0, 70.0, 30.0]),
-        (0.65, [40.0, 255.0, 100.0]),
-        (0.85, [255.0, 190.0, 0.0]),
-        (1.0, [255.0, 255.0, 255.0]),
+        (0.0, [8.0, 10.0, 16.0]),
+        (0.3, [18.0, 30.0, 70.0]),
+        (0.55, [30.0, 110.0, 190.0]),
+        (0.78, [90.0, 220.0, 235.0]),
+        (1.0, [250.0, 250.0, 255.0]),
     ];
     for w in stops.windows(2) {
         let (a, ca) = w[0];
@@ -48,8 +48,8 @@ pub fn waterfall_image(rows: &VecDeque<Vec<f32>>, width: usize, db_min: f32, db_
 }
 
 fn frame_rect(p: &egui::Painter, r: Rect) {
-    p.rect_filled(r, 0.0, BG);
-    p.rect_stroke(r, 0.0, Stroke::new(1.0, GREEN_DARK), StrokeKind::Inside);
+    p.rect_filled(r, 4.0, PANEL);
+    p.rect_stroke(r, 4.0, Stroke::new(1.0, GRID), StrokeKind::Inside);
 }
 
 /// Spectrum trace. Returns the frequency under a click, if any.
@@ -84,7 +84,7 @@ pub fn spectrum(ui: &mut egui::Ui, row: &[f32], center: f64, span: f64, db: (f32
         // glow fill
         let mut fill = Vec::with_capacity(pts.len() * 2);
         for q in &pts {
-            fill.push(Shape::line_segment([*q, Pos2::new(q.x, r.bottom())], Stroke::new(r.width() / n as f32 + 0.5, Color32::from_rgba_unmultiplied(57, 255, 110, 18))));
+            fill.push(Shape::line_segment([*q, Pos2::new(q.x, r.bottom())], Stroke::new(r.width() / n as f32 + 0.5, Color32::from_rgba_unmultiplied(79, 209, 232, 22))));
         }
         p.extend(fill);
         p.add(Shape::line(pts, Stroke::new(1.3, GREEN)));
@@ -189,7 +189,7 @@ pub fn radar(ui: &mut egui::Ui, planes: &[&Aircraft], station: (f64, f64), view:
         input.reset = true;
     }
     p.rect_filled(r, 0.0, BG);
-    p.circle_filled(c, rad, Color32::from_rgb(3, 14, 7));
+    p.circle_filled(c, rad, Color32::from_rgb(14, 17, 23));
     let mut map_status = None;
     if let Some(m) = map {
         let (shapes, labels) = crate::map::shapes(m.tiles, m.cache, r, rad, vlat, vlon, range_km, m.opacity, m.labels);
@@ -217,7 +217,7 @@ pub fn radar(ui: &mut egui::Ui, planes: &[&Aircraft], station: (f64, f64), view:
         let a = sweep as f32 - k as f32 * 0.025;
         let d = Vec2::new(a.sin(), -a.cos());
         let alpha = (120.0 * (1.0 - k as f32 / 24.0)) as u8;
-        pc.line_segment([st, st + d * rad * 2.0], Stroke::new(2.0, Color32::from_rgba_unmultiplied(57, 255, 110, alpha / 3)));
+        pc.line_segment([st, st + d * rad * 2.0], Stroke::new(2.0, Color32::from_rgba_unmultiplied(79, 209, 232, alpha / 3)));
     }
     pc.circle_filled(st, 3.5, AMBER);
     pc.text(st + Vec2::new(5.0, 5.0), Align2::LEFT_TOP, "YOU", FontId::monospace(9.0), AMBER);
@@ -374,41 +374,62 @@ pub fn skyplot(ui: &mut egui::Ui, sats: &[(String, f64, f64, Color32)], track: &
 /// ASCII-style bar meter.
 pub fn meter(ui: &mut egui::Ui, label: &str, frac: f32, text: &str, col: Color32) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{label:<8}")).color(GREEN_DIM));
-        let n = 24;
-        let k = ((frac.clamp(0.0, 1.0)) * n as f32).round() as usize;
-        ui.label(egui::RichText::new(format!("[{}{}]", "█".repeat(k), "·".repeat(n - k))).color(col));
+        ui.label(egui::RichText::new(label).color(GREEN_DIM).size(11.5));
+        let (r, p) = ui.allocate_painter(Vec2::new(150.0, 8.0), Sense::hover());
+        p.rect_filled(r.rect, 3.0, GRID);
+        let mut f = r.rect;
+        f.set_width(r.rect.width() * frac.clamp(0.0, 1.0));
+        p.rect_filled(f, 3.0, col);
         ui.label(egui::RichText::new(text).color(WHITE));
     });
 }
 
-pub fn header(ui: &mut egui::Ui, code: &str, title: &str, sub: &str) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("[{code}]")).color(AMBER).size(18.0));
-        ui.label(egui::RichText::new(title).color(GREEN).size(20.0).strong());
-    });
-    ui.label(egui::RichText::new(format!("// {sub}")).color(GREEN_DIM).size(11.5));
-    ui.add_space(4.0);
-    let (r, p) = ui.allocate_painter(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    p.line_segment([r.rect.left_center(), r.rect.right_center()], Stroke::new(1.0, GREEN_DARK));
-    ui.add_space(4.0);
+/// Page title with a one-line description. `code` is kept for call-site compatibility and not shown.
+pub fn header(ui: &mut egui::Ui, _code: &str, title: &str, sub: &str) {
+    ui.label(egui::RichText::new(sentence_case(title)).font(super::theme::bold(19.0)).color(GREEN));
+    ui.label(egui::RichText::new(sub).color(GREEN_DIM).size(12.5));
+    ui.add_space(6.0);
+}
+
+/// "SPECTRUM ANALYSER" → "Spectrum analyser" (keeps acronyms like ADS-B, DVB-T, ISM).
+pub fn sentence_case(s: &str) -> String {
+    let keep = ["ADS-B", "DVB-T", "ISM", "RX", "TV", "FM", "AM", "NFM", "WFM", "LRPT", "IQ", "RDS", "UHF", "VHF", "MHz", "kHz", "GHz", "CNR", "AGC", "SNR", "QTH", "ID", "CTCSS", "POCSAG", "DMR", "ACARS", "AIS", "APRS", "HUNT", "EPG", "PMR446", "SatDump", "RTL-SDR", "(RDS)", "(QTH)", "(MHz)"];
+    let small = ["ON", "OF", "TO", "IN", "AT", "BY", "OR", "AN", "A", "IS", "IT", "AS"];
+    // the first word that has letters gets the capital (titles often start with ▶ or ●)
+    let mut first = true;
+    s.split(' ').map(|w| {
+        let letters = w.chars().any(|c| c.is_alphabetic());
+        let core = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+        let out = if !letters || keep.contains(&w) || keep.contains(&core) || w.chars().any(|c| c.is_ascii_digit())
+            // already mixed case (a name like "Antena", "laSexta"): leave it alone
+            || w.chars().any(|c| c.is_lowercase())
+            // short all-caps words are acronyms (HD, TP, ID…), except a few English ones
+            || (core.chars().count() <= 2 && !small.contains(&core)) {
+            w.to_string()
+        } else {
+            let l = w.to_lowercase();
+            if first { let mut c = l.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() } else { l }
+        };
+        if letters { first = false; }
+        out
+    }).collect::<Vec<_>>().join(" ")
 }
 
 /// Big START / STOP control. Returns Some(true) to start, Some(false) to stop.
 pub fn start_stop(ui: &mut egui::Ui, running: bool, other: Option<&'static str>) -> Option<bool> {
-    let (txt, fill, fg) = if running {
-        ("■ STOP".to_string(), RED, BG)
+    let (txt, fill, fg, stroke) = if running {
+        ("■  Stop".to_string(), Color32::from_rgb(42, 20, 22), RED, RED)
     } else if let Some(o) = other {
-        (format!("▶ START  (stops {o})"), AMBER, BG)
+        (format!("▶  Start (stops {})", sentence_case(o)), AMBER, Color32::from_rgb(26, 20, 8), AMBER)
     } else {
-        ("▶ START".to_string(), GREEN, BG)
+        ("▶  Start".to_string(), CYAN, Color32::from_rgb(6, 34, 42), CYAN)
     };
-    let b = egui::Button::new(egui::RichText::new(txt).color(fg).strong().size(15.0)).fill(fill).min_size(Vec2::new(170.0, 30.0));
+    let b = egui::Button::new(egui::RichText::new(txt).color(fg).font(super::theme::bold(14.0))).fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(6.0).min_size(Vec2::new(120.0, 32.0));
     if ui.add(b).clicked() { Some(!running) } else { None }
 }
 
 pub fn panel_frame() -> egui::Frame {
-    egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, GREEN_DARK)).inner_margin(8.0)
+    egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, GRID)).corner_radius(8.0).inner_margin(12.0)
 }
 
 pub fn kv(ui: &mut egui::Ui, k: &str, v: impl Into<String>) {
@@ -477,4 +498,19 @@ pub fn tune_slider(ui: &mut egui::Ui, id_salt: &str, mhz: &mut f64, span: f64, s
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sentence_case;
+
+    #[test]
+    fn sentence_case_keeps_names_and_acronyms() {
+        assert_eq!(sentence_case("BAND SWEEP"), "Band sweep");
+        assert_eq!(sentence_case("LIVE · UHF 30 · 546 MHz"), "Live · UHF 30 · 546 MHz");
+        assert_eq!(sentence_case("▶ Antena 3 HD"), "▶ Antena 3 HD");
+        assert_eq!(sentence_case("CHANNELS ON UHF 30 (4)"), "Channels on UHF 30 (4)");
+        assert_eq!(sentence_case("STATION INFO (RDS)"), "Station info (RDS)");
+        assert_eq!(sentence_case("ADS-B SKY SCANNER"), "ADS-B sky scanner");
+    }
 }

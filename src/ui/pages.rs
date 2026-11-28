@@ -2,9 +2,11 @@
 mod adsb;
 mod data;
 mod docs;
+mod inspect;
 mod ism;
 mod logs;
 mod radio;
+mod scan;
 mod settings;
 mod spectrum;
 mod sweep;
@@ -13,9 +15,11 @@ mod weather;
 pub use adsb::*;
 pub use data::*;
 pub use docs::*;
+pub use inspect::*;
 pub use ism::*;
 pub use logs::*;
 pub use radio::*;
+pub use scan::*;
 pub use settings::*;
 pub use spectrum::*;
 pub use sweep::*;
@@ -40,15 +44,67 @@ fn note(ui: &mut egui::Ui, text: &str) {
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
-    ui.label(RichText::new(title).color(AMBER).strong());
+    ui.label(RichText::new(widgets::sentence_case(title)).font(bold(14.0)).color(TEXT));
+}
+
+/// small uppercase field label ("CENTER", "SPAN"…)
+fn caps(text: &str) -> RichText {
+    RichText::new(text.to_uppercase()).size(10.5).color(GREEN_DIM).extra_letter_spacing(0.6)
+}
+
+/// rounded tag with muted text
+fn pill(text: &str) -> RichText {
+    RichText::new(format!(" {text} ")).size(11.5).color(GREEN_DIM).background_color(PANEL2)
+}
+
+/// one button of a segmented control
+fn seg(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+    let (fg, bg, st) = if selected { (WHITE, ACCENT_BG, ACCENT_LINE) } else { (GREEN_DIM, PANEL2, GREEN_DARK) };
+    ui.add(egui::Button::new(RichText::new(text).color(fg).size(12.5)).fill(bg).stroke(egui::Stroke::new(1.0, st)).corner_radius(0.0))
+}
+
+/// (name, hint, centre MHz)
+pub(crate) const SPECTRUM_BANDS: [(&str, &str, f64); 6] = [
+    ("FM radio", "88–108 MHz", 98.0),
+    ("Walkie-talkies", "PMR446", 446.1),
+    ("Aircraft voice", "118–137 AM", 127.0),
+    ("Marine VHF", "156–162", 156.8),
+    ("Ham 2 m", "144–146", 145.5),
+    ("Sensors", "433.92 ISM", 433.92),
+];
+
+pub(crate) const RADIO_BANDS: [(&str, &str, f64); 7] = [
+    ("FM radio", "WFM", 98.0),
+    ("Walkie-talkies", "PMR446 ch 1, NFM", 446.00625),
+    ("Aircraft voice", "AM", 127.0),
+    ("Air emergency", "121.5 AM guard", 121.5),
+    ("Marine ch 16", "NFM", 156.8),
+    ("Ham 2 m", "calling, NFM", 145.5),
+    ("ISS", "voice / APRS, NFM", 145.8),
+];
+
+/// Row of quick-jump chips. Returns the centre (MHz) of the one clicked.
+fn band_shortcuts(ui: &mut egui::Ui, current_mhz: f64, bands: &[(&str, &str, f64)]) -> Option<f64> {
+    let mut out = None;
+    ui.horizontal(|ui| {
+        ui.label(caps("Jump to"));
+        for (name, sub, f) in bands {
+            let here = (current_mhz - f).abs() < 0.02;
+            let b = egui::Button::new(RichText::new(*name).color(if here { WHITE } else { GREEN }).size(12.5))
+                .fill(if here { ACCENT_BG } else { PANEL2 })
+                .stroke(egui::Stroke::new(1.0, if here { ACCENT_LINE } else { GREEN_DARK }))
+                .corner_radius(14.0);
+            if ui.add(b).on_hover_text(format!("{sub} · {f} MHz")).clicked() { out = Some(*f); }
+        }
+    });
+    out
 }
 
 fn gain_row(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("GAIN").color(GREEN_DIM));
-        let mut ch = ui.checkbox(&mut app.gain_auto, "auto").changed();
+        let mut ch = ui.checkbox(&mut app.gain_auto, "Auto").changed();
         ui.add_enabled_ui(!app.gain_auto, |ui| {
-            ch |= ui.add(egui::Slider::new(&mut app.gain_val, 0.0..=49.6).suffix(" dB").step_by(0.1)).changed();
+            ch |= ui.add(egui::Slider::new(&mut app.gain_val, 0.0..=49.6).suffix(" dB").step_by(0.1)).on_hover_text("gain").changed();
         });
         hint(ui, "Receiver amplification. Too low: weak signals vanish. Too high: overload, fake signals everywhere. Start ~30 dB; ADS-B likes 40–49 dB.");
         if ch {
@@ -63,9 +119,9 @@ fn gain_row(app: &mut App, ui: &mut egui::Ui) {
 /// Grouped preset dropdown. Returns the chosen (label, MHz, extra) entry.
 fn preset_menu<T: Clone>(ui: &mut egui::Ui, id: &str, groups: &[(&str, Vec<(&str, f64, T)>)]) -> Option<(f64, T)> {
     let mut out = None;
-    egui::ComboBox::from_id_salt(id).selected_text("PRESETS").width(130.0).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).selected_text("Presets").width(130.0).show_ui(ui, |ui| {
         for (g, items) in groups {
-            ui.label(RichText::new(*g).color(AMBER).size(11.0));
+            ui.label(caps(g));
             for (name, f, extra) in items {
                 if ui.selectable_label(false, format!("  {name:<22} {f:.4}")).clicked() {
                     out = Some((*f, extra.clone()));
@@ -149,22 +205,18 @@ pub fn freq_link(app: &mut App, ui: &mut egui::Ui, hz: f64) {
         ui.label(RichText::new(format!("{:.5} MHz · {}", hz / 1e6, band_name(hz))).color(AMBER));
         if let Some(ch) = channel_info(hz) { note(ui, &ch); }
         let demod = if (87.5e6..108.0e6).contains(&hz) { Demod::Wfm } else if (108e6..137e6).contains(&hz) { Demod::Am } else { Demod::Nfm };
-        if ui.button(format!("▶ listen now ({})", demod.name())).clicked() {
+        if ui.button(format!("▶ Listen now ({})", demod.name())).clicked() {
             app.radio.freq_mhz = hz / 1e6;
             app.radio.demod = demod;
             app.start(StartParams::Radio(modes::radio::Params { freq_hz: hz, demod, squelch_db: app.radio.squelch, volume: app.radio.volume, scan: None }));
             app.page = Page::Radio;
         }
-        if ui.button("◎ inspect in SPECTRUM (with audio)").clicked() {
-            // keep the signal off the centre (DC spike)
-            app.spec.center_mhz = (hz - 300e3) / 1e6;
-            app.spec.cursor = Some(hz);
+        if ui.button("↗ Inspect (with audio)").clicked() {
             app.spec.listen = modes::Listen::Auto;
-            app.start(StartParams::Spectrum(modes::spectrum::Params { center_hz: hz - 300e3, rate: app.spec.rate, fft: app.spec.fft, inspect: Some(hz), auto_id: false, listen: modes::Listen::Auto, volume: app.spec.volume }));
-            app.page = Page::Spectrum;
+            crate::ui::signals::open_inspect(app, hz);
         }
         for p in [modes::data::Proto::Dmr, modes::data::Proto::Pocsag] {
-            if ui.button(format!("decode as {}", p.name())).clicked() {
+            if ui.button(format!("Decode as {}", p.name())).clicked() {
                 app.data.proto = p;
                 app.data.custom_mhz = hz / 1e6;
                 app.start(StartParams::Data(modes::data::Params { proto: p, custom_hz: hz, band: app.data.band }));
@@ -178,14 +230,14 @@ pub fn freq_link(app: &mut App, ui: &mut egui::Ui, hz: f64) {
                 .min_by(|a, b| (a.1.freq - hz).abs().partial_cmp(&(b.1.freq - hz).abs()).unwrap()).map(|(i, _)| i);
             let idx = near(&s);
             let fav = idx.map(|i| s.discoveries.items[i].favourite).unwrap_or(false);
-            if ui.button(if fav { "remove from favourites" } else { "add to favourites" }).on_hover_text("favourites live in SPECTRUM → DISCOVER and survive REFRESH").clicked() {
+            if ui.button(if fav { "★ Remove from favourites" } else { "☆ Add to favourites" }).on_hover_text("favourites stay in Signals across restarts").clicked() {
                 if idx.is_none() { s.discoveries.record(hz, 12.5e3, -120.0, 0.0, "manual", band_name(hz)); }
                 if let Some(i) = near(&s) { s.discoveries.items[i].favourite = !fav; }
                 s.discoveries.dirty = true;
                 s.discoveries.rev += 1;
             }
         }
-        if ui.button("copy frequency").clicked() { ui.ctx().copy_text(format!("{:.5}", hz / 1e6)); }
+        if ui.button("Copy frequency").clicked() { ui.ctx().copy_text(format!("{:.5}", hz / 1e6)); }
     });
 }
 

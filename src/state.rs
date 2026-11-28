@@ -368,6 +368,22 @@ pub struct AnalyzerState {
     /// demodulator currently feeding the speakers (None = not listening)
     pub listening: Option<String>,
     pub audio_level: f32,
+    /// Inspect: probe + try-all decoders are running on this signal
+    pub decoding: bool,
+    pub probe: Option<crate::dsp::probe::ProbeResult>,
+    pub probe_rate: f32,
+    pub decoder_hits: Vec<(&'static str, u32)>,
+    pub decoded: Vec<InspectMsg>,
+}
+
+/// A message decoded while inspecting one signal.
+#[derive(Clone, Debug, Default)]
+pub struct InspectMsg {
+    pub at: String,
+    pub proto: &'static str,
+    pub from: String,
+    pub summary: String,
+    pub fields: String,
 }
 
 #[derive(Default)]

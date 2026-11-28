@@ -1,7 +1,7 @@
 use super::*;
 
 pub fn weather(app: &mut App, ui: &mut egui::Ui) {
-    widgets::header(ui, "04", "METEOR-M WEATHER SATELLITES", "Russian polar satellites send live Earth images (LRPT) on 137 MHz as they pass overhead, ~4–6 times a day");
+    widgets::header(ui, "04", "Meteor-M weather satellites", "Russian polar satellites send live Earth images (LRPT) on 137 MHz as they pass overhead, ~4–6 times a day");
     let running = app.engine.is_running(ModeKind::Weather);
     let armed = app.engine.armed.is_some();
     let sat_info = &SATS[app.wx.sat];
@@ -22,25 +22,25 @@ pub fn weather(app: &mut App, ui: &mut egui::Ui) {
     };
     // ---- next image banner
     let mine: Vec<crate::orbit::Pass> = passes.iter().filter(|p| p.sat == sat_info.name).cloned().collect();
-    egui::Frame::new().fill(BG).stroke(egui::Stroke::new(1.0, CYAN)).inner_margin(8.0).show(ui, |ui| {
+    egui::Frame::new().fill(ACCENT_BG).stroke(egui::Stroke::new(1.0, ACCENT_LINE)).corner_radius(8.0).inner_margin(12.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         match crate::orbit::next_image(&mine, &obs, now) {
             Some((p, day)) => {
                 let live = p.aos <= now;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(if live { "IMAGE PASS IN PROGRESS" } else { "NEXT IMAGE" }).color(BG).background_color(CYAN).strong());
-                    ui.label(RichText::new(if live { format!("ends {}", time::until(&p.los)) } else { time::until(&p.aos) }).color(CYAN).size(22.0).strong());
+                    ui.label(caps(if live { "Image pass in progress" } else { "Next image" }));
+                    ui.label(RichText::new(if live { format!("ends {}", time::until(&p.los)) } else { time::until(&p.aos) }).color(CYAN).font(mono(22.0)));
                     ui.label(RichText::new(format!("{} · {} → {} · max {:.0}° ({})", p.sat.replace("METEOR-", ""), time::day_hm(&p.aos), time::hms(&p.los), p.max_el, crate::orbit::pass_quality(p.max_el).0)).color(WHITE))
                         .on_hover_text(format!("AOS {}\nLOS {}", time::utc_tip(&p.aos), time::utc_tip(&p.los)));
                 });
                 ui.label(RichText::new(if day {
-                    "DAYLIGHT pass → full colour visible image expected (plus infrared)"
+                    "Daylight pass → full colour visible image expected (plus infrared)"
                 } else {
-                    "NIGHT pass → infrared channels only (clouds, no colour)"
+                    "Night pass → infrared channels only (clouds, no colour)"
                 }).color(if day { AMBER } else { GREEN_DIM }));
                 let sd = crate::sdr::which(&app.engine.cfg.satdump_bin).is_some();
                 note(ui, &format!(
-                    "image ready ~1–3 min after the pass ends{}. Arm AUTO-CAPTURE and leave the app open, or press START when the countdown hits zero.",
+                    "image ready ~1–3 min after the pass ends{}. Arm auto-capture and leave the app open, or press Start when the countdown hits zero.",
                     if sd { " (SatDump decodes it automatically)" } else { " — install SatDump (AUR) to turn recordings into images" }
                 ));
             }
@@ -59,15 +59,15 @@ pub fn weather(app: &mut App, ui: &mut egui::Ui) {
                 app.engine.stop();
             }
         }
-        let arm_txt = if armed { "◉ ARMED — waits for the satellite (click to disarm)" } else { "◎ AUTO-CAPTURE NEXT PASS" };
-        let b = egui::Button::new(RichText::new(arm_txt).color(if armed { BG } else { CYAN })).fill(if armed { CYAN } else { PANEL2 });
+        let arm_txt = if armed { "● Armed: waits for the satellite (click to disarm)" } else { "○ Auto-capture next pass" };
+        let b = egui::Button::new(RichText::new(arm_txt).color(if armed { ON_ACCENT } else { CYAN })).fill(if armed { CYAN } else { PANEL2 }).stroke(egui::Stroke::new(1.0, ACCENT_LINE));
         if ui.add(b).on_hover_text("starts recording when the satellite rises, stops when it sets, then decodes. Keep the app open.").clicked() {
             app.engine.armed = if armed { None } else { Some(params(app)) };
             if !armed { crate::okay!("meteor", "auto-capture armed for {}", sat_info.name); }
         }
         ui.separator();
         ui.add_enabled_ui(!running, |ui| {
-            ui.label(RichText::new("SATELLITE").color(GREEN_DIM));
+            ui.label(caps("SATELLITE"));
             egui::ComboBox::from_id_salt("sat").selected_text(sat_info.name).show_ui(ui, |ui| {
                 for (i, s) in SATS.iter().enumerate() { ui.selectable_value(&mut app.wx.sat, i, s.name); }
             });
@@ -101,7 +101,7 @@ pub fn weather(app: &mut App, ui: &mut egui::Ui) {
             });
             if let Some(s) = sats.first() { note(ui, &format!("orbit data: {} · times in {}", s.tle_source, time::tz())); }
             egui::Grid::new("passes").striped(true).spacing(Vec2::new(10.0, 2.0)).show(ui, |ui| {
-                for h in ["SAT", "RISES", "SETS", "MAX", "QUALITY", "LIGHT", "DIR", "STARTS"] { ui.label(RichText::new(h).color(AMBER).size(11.0)); }
+                for h in ["SAT", "RISES", "SETS", "MAX", "QUALITY", "LIGHT", "DIR", "STARTS"] { ui.label(caps(h)); }
                 ui.end_row();
                 for p in passes.iter().filter(|p| p.los > now).take(14) {
                     let live = p.aos <= now;
@@ -120,7 +120,7 @@ pub fn weather(app: &mut App, ui: &mut egui::Ui) {
                     ui.label(c(ql.to_string()));
                     ui.label(RichText::new(if day { "day" } else { "night" }).color(if day { AMBER } else { GREEN_DIM }).size(11.5)).on_hover_text(if day { "daylight: colour image" } else { "night: infrared only" });
                     ui.label(c(format!("{}→{}", compass(p.aos_az), compass(p.los_az))));
-                    ui.label(c(if live { "NOW".into() } else { time::until(&p.aos) }));
+                    ui.label(c(if live { "now".into() } else { time::until(&p.aos) }));
                     ui.end_row();
                 }
             });
@@ -204,7 +204,7 @@ pub fn weather(app: &mut App, ui: &mut egui::Ui) {
                     .filter(|p| p.extension().map(|x| x == "cs16").unwrap_or(false)).collect()).unwrap_or_default();
                 recs.sort();
                 recs.reverse();
-                egui::ComboBox::from_id_salt("recs").selected_text(format!("RECORDINGS ({})", recs.len())).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("recs").selected_text(format!("Recordings ({})", recs.len())).show_ui(ui, |ui| {
                     for r in &recs {
                         let mb = std::fs::metadata(r).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
                         if ui.selectable_label(false, format!("{}  ({mb:.0} MB)", r.file_name().unwrap_or_default().to_string_lossy())).clicked() {
@@ -334,7 +334,7 @@ pub(crate) fn pass_details(app: &mut App, ui: &mut egui::Ui, p: &crate::orbit::P
         if p.aos > chrono::Utc::now() {
             let idx = SATS.iter().position(|s| s.name == p.sat);
             if let Some(i) = idx {
-                if ui.button(RichText::new("◎ capture this satellite's next pass").color(CYAN)).clicked() {
+                if ui.button(RichText::new("○ Capture this satellite's next pass").color(CYAN)).clicked() {
                     app.wx.sat = i;
                     app.wx.freq_idx = 0;
                     app.engine.armed = Some(modes::weather::Params {
@@ -376,7 +376,7 @@ pub(crate) fn recordings_panel(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new(time::day_hm(&t)).color(GREEN_DIM).size(11.5));
                 ui.label(RichText::new(truncate(&name, 44)).color(WHITE).size(11.5)).on_hover_text(p.display().to_string());
                 ui.label(RichText::new(format!("{:.0} MB", *len as f64 / 1e6)).color(GREEN_DIM).size(11.5));
-                if ui.add_enabled(has_satdump && !decoding, egui::Button::new("DECODE")).clicked() {
+                if ui.add_enabled(has_satdump && !decoding, egui::Button::new("Decode")).clicked() {
                     let baud = if name.contains("80000") || app.wx.baud80 { 80_000 } else { 72_000 };
                     modes::weather::spawn_satdump(&app.engine.cfg, &app.engine.shared, p, baud);
                 }

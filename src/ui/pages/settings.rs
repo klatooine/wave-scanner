@@ -1,13 +1,14 @@
 use super::*;
 
 pub fn settings(app: &mut App, ui: &mut egui::Ui) {
-    widgets::header(ui, "10", "SETTINGS", format!("saved to {}", crate::config::Config::path().display()).as_str());
+    widgets::header(ui, "10", "Settings", format!("saved to {}", crate::config::Config::path().display()).as_str());
     let c = &mut app.cfg_edit;
     ui.columns(2, |cols| {
         let ui = &mut cols[0];
         widgets::panel_frame().show(ui, |ui| {
-            ui.label(RichText::new("SOURCE").color(AMBER));
-            ui.checkbox(&mut c.simulate, "SIMULATOR (no hardware — synthetic RF world)");
+            ui.set_width(ui.available_width());
+            section(ui, "Source");
+            ui.checkbox(&mut c.simulate, "Simulator (no hardware: a synthetic RF world)");
             ui.checkbox(&mut c.spawn_rtl_tcp, "spawn local rtl_tcp (uncheck to use a remote server)");
             ui.horizontal(|ui| { ui.label("rtl_tcp host"); ui.text_edit_singleline(&mut c.rtl_tcp_host); });
             ui.horizontal(|ui| { ui.label("port"); ui.add(egui::DragValue::new(&mut c.rtl_tcp_port)); ui.label("device #"); ui.add(egui::DragValue::new(&mut c.device_index).range(0..=8)); });
@@ -16,15 +17,16 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(6.0);
         widgets::panel_frame().show(ui, |ui| {
-            ui.label(RichText::new("STATION (QTH)").color(AMBER));
+            ui.set_width(ui.available_width());
+            section(ui, "Station location");
             ui.horizontal(|ui| { ui.label("lat"); ui.add(egui::DragValue::new(&mut c.station_lat).range(-90.0..=90.0).speed(0.001).fixed_decimals(4)); ui.label("lon"); ui.add(egui::DragValue::new(&mut c.station_lon).range(-180.0..=180.0).speed(0.001).fixed_decimals(4)); });
             ui.horizontal(|ui| { ui.label("altitude m"); ui.add(egui::DragValue::new(&mut c.station_alt_m).range(-100.0..=5000.0)); });
             ui.label(RichText::new("used for ADS-B range/bearing, CPR decoding and satellite passes").color(GREEN_DIM).size(10.5));
         });
         ui.add_space(6.0);
         widgets::panel_frame().show(ui, |ui| {
-            ui.label(RichText::new("UI / STORAGE").color(AMBER));
-            ui.checkbox(&mut c.scanlines, "CRT scanlines");
+            ui.set_width(ui.available_width());
+            section(ui, "Map and storage");
             ui.horizontal(|ui| { ui.label("map source"); ui.text_edit_singleline(&mut c.map_tilejson); });
             ui.label(RichText::new("TileJSON URL or .../{z}/{x}/{y}.pbf template (OpenMapTiles schema). Restart to apply.").color(GREEN_DIM).size(10.5));
             ui.horizontal(|ui| {
@@ -36,14 +38,15 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
 
         let ui = &mut cols[1];
         widgets::panel_frame().show(ui, |ui| {
-            ui.label(RichText::new("EXTERNAL TOOLS").color(AMBER));
+            ui.set_width(ui.available_width());
+            section(ui, "External tools");
             for (name, what, path, hint) in &app.tools {
                 ui.horizontal(|ui| {
                     match path {
-                        Some(_) => ui.label(RichText::new("[FOUND]  ").color(GREEN)),
-                        None => ui.label(RichText::new("[MISSING]").color(RED)),
+                        Some(_) => ui.label(RichText::new("● found  ").color(OK).size(12.0)),
+                        None => ui.label(RichText::new("● missing").color(RED).size(12.0)),
                     };
-                    ui.label(RichText::new(format!("{name:<10}")).color(WHITE));
+                    ui.label(RichText::new(format!("{name:<10}")).font(mono(12.5)).color(WHITE));
                     ui.label(RichText::new(what).color(GREEN_DIM).size(11.0));
                 });
                 if path.is_none() { ui.label(RichText::new(format!("           → {hint}")).color(AMBER).size(11.0)); }
@@ -57,8 +60,19 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        if ui.add(egui::Button::new(RichText::new("SAVE & APPLY").color(BG).strong()).fill(GREEN)).clicked() {
+        if ui.add(egui::Button::new(RichText::new("Save & apply").color(ON_ACCENT).strong()).fill(CYAN)).clicked() {
             let was_sim = app.engine.cfg.simulate;
+            if was_sim != app.cfg_edit.simulate {
+                // real and simulated signals live in separate folders: swap the lists
+                let old_dir = app.engine.cfg.store_dir();
+                let new_dir = app.cfg_edit.store_dir();
+                let mut s = app.engine.shared.lock();
+                s.discoveries.save(&old_dir);
+                s.discoveries = Default::default();
+                s.discoveries.load(&new_dir);
+                s.stations.clear();
+                s.load_stations(&new_dir);
+            }
             app.engine.cfg = app.cfg_edit.clone();
             match app.cfg_edit.save() {
                 Ok(_) => crate::okay!("config", "saved — applies to the next START"),
