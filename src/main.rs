@@ -90,6 +90,12 @@ enum Command {
         /// sample rate in MS/s (only needed without the .json sidecar)
         #[arg(long)]
         rate: Option<f64>,
+        /// also demodulate this frequency (MHz) to a WAV next to the capture
+        #[arg(long)]
+        listen: Option<f64>,
+        /// demodulator for --listen: wfm, nfm or am
+        #[arg(long, default_value = "nfm")]
+        demod: String,
     },
 }
 
@@ -215,8 +221,12 @@ fn main() -> anyhow::Result<()> {
             let p = survey::run(&cfg, &a)?;
             if !a.list { print!("\n{}", std::fs::read_to_string(&p).unwrap_or_default()); }
         }
-        Command::IqAnalyse { input, freq, rate } => {
+        Command::IqAnalyse { input, freq, rate, listen, demod } => {
             print!("{}", sdr::capture::analyse(&input, freq, rate)?);
+            if let Some(f) = listen {
+                let (wav, note) = sdr::capture::listen(&input, f, &demod)?;
+                println!("listen {f:.4} MHz {demod}: {note}\n  → {}", wav.display());
+            }
         }
         Command::Check => {
             log::set_echo(true);

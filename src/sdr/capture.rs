@@ -330,9 +330,9 @@ fn verdict(s: &Stats, m: &Meta) -> Vec<String> {
     } else if s.code_max >= 250 || s.code_min <= 5 {
         v.push("near clipping: peaks reach the ADC limits — gain is at the top of the useful range".into());
     }
-    if s.rms_i.max(s.rms_q) < 3.0 {
+    if s.rms_i.max(s.rms_q) < 1.5 {
         v.push(format!("signal level tiny (RMS {:.1} codes, {} codes used): the ADC only sees a few bits — gain far too low, antenna disconnected, or the tuner is not delivering anything", s.rms_i.max(s.rms_q), s.codes_used));
-    } else if s.rms_i.max(s.rms_q) < 8.0 {
+    } else if s.rms_i.max(s.rms_q) < 3.0 {
         v.push(format!("low level (RMS {:.1} codes): raise the gain for weak signals", s.rms_i.max(s.rms_q)));
     } else if s.rms_i.max(s.rms_q) > 45.0 {
         v.push(format!("high level (RMS {:.1} codes): little headroom, intermodulation likely", s.rms_i.max(s.rms_q)));
@@ -371,7 +371,14 @@ fn verdict(s: &Stats, m: &Meta) -> Vec<String> {
         v.push(format!("power jumps in {:.0}% of frames: bursty signals or the automatic gain pumping", s.unsteady_frames * 100.0));
     }
     if m.gain_db.is_none() {
-        v.push("gain = auto: rtl_tcp also enables the RTL2832 digital AGC, which often lifts the noise and hides weak signals — compare with a fixed gain".into());
+        v.push("gain = auto: the tuner AGC plus the RTL2832 digital AGC push the noise up to a fixed loud level (about -8 dBFS) — use a fixed gain".into());
+    }
+    // what the radio's squelch meter will read on an empty channel
+    if m.sample_rate > 0 {
+        let ch = s.noise_floor_db + 10.0 * (12_500.0 / m.sample_rate as f32).log10();
+        if ch > -45.0 {
+            v.push(format!("an empty 12.5 kHz channel reads about {ch:.0} dB: a squelch at the default -45 dB stays open on hiss — set it to about {:.0} dB or lower the gain", ch + 6.0));
+        }
     }
     if v.is_empty() { v.push("looks healthy".into()); }
     v
@@ -439,6 +446,62 @@ fn heat(t: f32) -> image::Rgb<u8> {
     image::Rgb([c(t * 3.0 - 1.5), c(t * 3.0 - 0.5).min(c(3.0 - t * 3.0 + 0.5)), c(0.6 - t * 2.0 + (t - 0.8) * 4.0)])
 }
 
+/// Demodulate one channel of a capture to a WAV, so a capture can be listened to (and checked
+/// for real audio) without the dongle. Returns a one-line verdict.
+/// `demod`: wfm, nfm or am. Output `<stem>_<freq>MHz_<demod>.wav`, 32 kHz mono.
+pub fn listen(path: &Path, freq_mhz: f64, demod: &str) -> Result<(PathBuf, String)> {
+    use crate::dsp::{Decim, DecimReal, FmDemod, Nco};
+    let meta: Meta = serde_json::from_str(&std::fs::read_to_string(path.with_extension("json")).context("needs the .json sidecar")?)?;
+    let raw = std::fs::read(path)?;
+    let rate = meta.sample_rate as f64;
+    let off = freq_mhz * 1e6 - meta.center_hz;
+    if off.abs() > rate / 2.0 * 0.9 { bail!("{freq_mhz} MHz is outside this capture ({:.3} ± {:.3} MHz)", meta.center_hz / 1e6, rate / 2e6); }
+    let lut = super::u8_lut();
+    let mut x: Vec<Complex32> = raw.chunks_exact(2).map(|p| Complex32::new(lut[p[0] as usize], lut[p[1] as usize])).collect();
+    Nco::new(-off, rate).mix(&mut x);
+    // first stage to ~256 kHz
+    let d1 = ((rate / 256_000.0).round() as usize).max(1);
+    let r1 = rate / d1 as f64;
+    let wide = demod.eq_ignore_ascii_case("wfm");
+    let mut a = vec![];
+    Decim::new(d1, (if wide { 110_000.0 } else { 40_000.0 } / rate) as f32, 63).process(&x, &mut a);
+    let d2 = ((r1 / 32_000.0).round() as usize).max(1);
+    let r2 = r1 / d2 as f64;
+    let mut audio: Vec<f32> = vec![];
+    let note;
+    if wide {
+        let mut mpx = vec![];
+        FmDemod::new(75_000.0, r1 as f32).process(&a, &mut mpx);
+        // 19 kHz stereo pilot vs the noise next to it: a real station shows a sharp line
+        let g = |f: f64| -> f64 {
+            let w = std::f64::consts::TAU * f / r1;
+            let (mut s1, mut s2) = (0f64, 0f64);
+            for v in &mpx { let s0 = *v as f64 + 2.0 * w.cos() * s1 - s2; s2 = s1; s1 = s0; }
+            (s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2).max(1e-30)
+        };
+        let pilot = 10.0 * (g(19_000.0) / ((g(17_300.0) + g(20_700.0)) / 2.0)).log10();
+        note = format!("stereo pilot {pilot:+.0} dB over the noise next to it ({})", if pilot > 15.0 { "a real station, demodulates cleanly" } else { "no clean pilot: weak, mono or noise" });
+        DecimReal::new(d2, (15_000.0 / r1) as f32, 63).process(&mpx, &mut audio);
+    } else {
+        let mut ch = vec![];
+        Decim::new(d2, (if demod.eq_ignore_ascii_case("am") { 4_500.0 } else { 7_000.0 } / r1) as f32, 63).process(&a, &mut ch);
+        if demod.eq_ignore_ascii_case("am") {
+            let env: Vec<f32> = ch.iter().map(|c| c.norm()).collect();
+            let mean = env.iter().sum::<f32>() / env.len().max(1) as f32;
+            audio = env.iter().map(|e| (e - mean) / mean.max(1e-6) * 0.8).collect();
+        } else {
+            FmDemod::new(5_000.0, r2 as f32).process(&ch, &mut audio);
+        }
+        let p = crate::dsp::power_db(&ch);
+        note = format!("channel power {p:.1} dBFS (wideband floor {:.1} dB)", meta.stats.as_ref().map(|s| s.noise_floor_db).unwrap_or(f32::NAN));
+    }
+    let out = path.with_file_name(format!("{}_{:.4}MHz_{}.wav", path.file_stem().unwrap().to_string_lossy(), freq_mhz, demod.to_lowercase()));
+    let mut w = hound::WavWriter::create(&out, hound::WavSpec { channels: 1, sample_rate: r2.round() as u32, bits_per_sample: 16, sample_format: hound::SampleFormat::Int })?;
+    for v in &audio { w.write_sample((v.clamp(-1.0, 1.0) * 30000.0) as i16)?; }
+    w.finalize()?;
+    Ok((out, note))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +533,12 @@ mod tests {
         // re-analysis of the file gives the same numbers
         let rep = analyse(p, None, None).unwrap();
         assert!(rep.contains("446.050000 MHz"), "{rep}");
+        // and a channel of it can be demodulated to a WAV
+        let (wav, _) = listen(p, 446.00625, "nfm").unwrap();
+        let r = hound::WavReader::open(&wav).unwrap();
+        assert_eq!(r.spec().sample_rate, 32_000);
+        assert!(r.len() > 10_000, "{}", r.len());
+        assert!(listen(p, 450.0, "nfm").is_err(), "outside the capture");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -480,7 +549,7 @@ mod tests {
         let mk = |amp: f32| -> Vec<u8> {
             (0..200_000).flat_map(|i| {
                 let ph = std::f32::consts::TAU * 100_000.0 * i as f32 / rate as f32;
-                let noise = ((i * 7919 % 13) as f32 - 6.0) * 0.004;
+                let noise = ((i * 7919 % 13) as f32 - 6.0) * 0.004 * amp.min(1.0) / 0.3;
                 [to_u8(amp * ph.cos() + noise), to_u8(amp * ph.sin() - noise)]
             }).collect()
         };
@@ -491,7 +560,7 @@ mod tests {
         let (s, _) = analyse_bytes(&mk(1.5), &meta);
         assert!(s.clip_fraction > 0.1);
         assert!(s.verdict.iter().any(|v| v.starts_with("OVERLOAD")), "{:?}", s.verdict);
-        let (s, _) = analyse_bytes(&mk(0.005), &meta);
+        let (s, _) = analyse_bytes(&mk(0.001), &meta);
         assert!(s.verdict.iter().any(|v| v.contains("tiny")), "{:?}", s.verdict);
     }
 }
