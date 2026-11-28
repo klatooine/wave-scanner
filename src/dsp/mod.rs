@@ -1,5 +1,6 @@
 //! DSP building blocks: FFT spectrum, FIR design, decimators, NCO, demodulators, PSK recovery.
 pub mod ctcss;
+pub mod denoise;
 pub mod probe;
 pub mod psk;
 pub mod rds;

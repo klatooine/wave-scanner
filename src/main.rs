@@ -93,7 +93,7 @@ enum Command {
         /// also demodulate this frequency (MHz) to a WAV next to the capture
         #[arg(long)]
         listen: Option<f64>,
-        /// demodulator for --listen: wfm, nfm or am
+        /// demodulator for --listen: wfm, nfm or am (add +nr for noise reduction, e.g. am+nr)
         #[arg(long, default_value = "nfm")]
         demod: String,
     },

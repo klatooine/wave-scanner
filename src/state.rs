@@ -159,6 +159,8 @@ pub struct RadioState {
     pub signal_kind: Option<String>,
     /// save every transmission to its own file (set by the UI, read by the worker)
     pub auto_record: bool,
+    /// voice noise reduction for AM / NFM is on unless this is set (set by the UI)
+    pub noise_reduction_off: bool,
     /// transmission being auto-recorded now: (file, seconds)
     pub tx_recording: Option<(std::path::PathBuf, f32)>,
     /// auto-recorded transmissions, newest first: (time, freq, seconds, audio file)

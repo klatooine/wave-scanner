@@ -450,6 +450,8 @@ fn heat(t: f32) -> image::Rgb<u8> {
 /// for real audio) without the dongle. Returns a one-line verdict.
 /// `demod`: wfm, nfm or am. Output `<stem>_<freq>MHz_<demod>.wav`, 32 kHz mono.
 pub fn listen(path: &Path, freq_mhz: f64, demod: &str) -> Result<(PathBuf, String)> {
+    // "am+nr" / "nfm+nr": with the receiver's voice noise reduction
+    let (demod, demod_nr) = match demod.split_once('+') { Some((d, "nr")) => (d, true), _ => (demod, false) };
     use crate::dsp::{Decim, DecimReal, FmDemod, Nco};
     let meta: Meta = serde_json::from_str(&std::fs::read_to_string(path.with_extension("json")).context("needs the .json sidecar")?)?;
     let raw = std::fs::read(path)?;
@@ -492,10 +494,11 @@ pub fn listen(path: &Path, freq_mhz: f64, demod: &str) -> Result<(PathBuf, Strin
         } else {
             FmDemod::new(5_000.0, r2 as f32).process(&ch, &mut audio);
         }
+        if demod_nr { crate::dsp::denoise::Denoise::new(r2 as f32).process(&mut audio); }
         let p = crate::dsp::power_db(&ch);
         note = format!("channel power {p:.1} dBFS (wideband floor {:.1} dB)", meta.stats.as_ref().map(|s| s.noise_floor_db).unwrap_or(f32::NAN));
     }
-    let out = path.with_file_name(format!("{}_{:.4}MHz_{}.wav", path.file_stem().unwrap().to_string_lossy(), freq_mhz, demod.to_lowercase()));
+    let out = path.with_file_name(format!("{}_{:.4}MHz_{}{}.wav", path.file_stem().unwrap().to_string_lossy(), freq_mhz, demod.to_lowercase(), if demod_nr { "_nr" } else { "" }));
     let mut w = hound::WavWriter::create(&out, hound::WavSpec { channels: 1, sample_rate: r2.round() as u32, bits_per_sample: 16, sample_format: hound::SampleFormat::Int })?;
     for v in &audio { w.write_sample((v.clamp(-1.0, 1.0) * 30000.0) as i16)?; }
     w.finalize()?;

@@ -124,6 +124,14 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                 }
+                ui.separator();
+                let (mut auto_rec, mut nr) = { let s = app.engine.shared.lock(); (s.radio.auto_record, !s.radio.noise_reduction_off) };
+                if ui.checkbox(&mut auto_rec, "auto-record calls").on_hover_text(format!("save every transmission to its own WAV (plus its I/Q) in {}/radio/transmissions — only the calls, no silence or hiss", app.engine.cfg.data_dir.display())).changed() {
+                    app.engine.shared.lock().radio.auto_record = auto_rec;
+                }
+                if ui.checkbox(&mut nr, "noise reduction").on_hover_text("AM / NFM: keep the voice band (300–3000 Hz) and push down the steady hiss under the voice. Recordings get it too.").changed() {
+                    app.engine.shared.lock().radio.noise_reduction_off = !nr;
+                }
             });
             if running && !audio_ok { ui.label(RichText::new("[!] no audio device — meter only").color(RED)); }
             ui.horizontal(|ui| {

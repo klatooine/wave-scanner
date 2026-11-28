@@ -137,6 +137,8 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
     let mut raw: Vec<num_complex::Complex32> = vec![];
     let mut txrec = TxRecorder::new(ctx.cfg.subdir("radio").join("transmissions"), AUDIO_RATE);
     let mut auto_rec = ctx.shared.lock().radio.auto_record;
+    let mut nr = !ctx.shared.lock().radio.noise_reduction_off;
+    let mut denoise = dsp::denoise::Denoise::new(AUDIO_RATE as f32);
     let mut wav: Option<(hound::WavWriter<std::io::BufWriter<std::fs::File>>, std::path::PathBuf, u64)> = None;
     let set_scan = |s: &mut crate::state::Shared, sc: &Option<ScanCfg>| {
         s.radio.scan_range = sc.as_ref().map(|c| (c.start_hz, c.end_hz, scanplan::norm_step(c.step_hz)));
@@ -163,6 +165,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
     macro_rules! reset_channel {
         () => {{
             ctcss.reset();
+            denoise.reset();
             probe = Default::default();
             kind = None;
             probe_at = None;
@@ -433,6 +436,8 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
                 af2.iter_mut().for_each(|v| *v *= g);
             }
         }
+        // voice noise reduction (AM / NFM): voice band + spectral subtraction of the hiss
+        if nr && chain.demod != Demod::Wfm { denoise.process(&mut af2); }
         // while scanning, the squelch is at least 8 dB above the learned noise floor
         let floor = if floor_hist.len() >= if fast.is_none() || paused.is_some() { 3 } else { 8 } {
             let mut v: Vec<f32> = floor_hist.iter().copied().collect();
@@ -549,6 +554,7 @@ pub fn run(ctx: Ctx, p: Params) -> Result<()> {
             s.radio.stereo = false;
         }
         auto_rec = s.radio.auto_record;
+        nr = !s.radio.noise_reduction_off;
         s.radio.tx_recording = txrec.active().map(|(p, t)| (p.clone(), t));
         s.radio.recording = wav.as_ref().map(|(_, p, n)| (p.clone(), *n as f32 / AUDIO_RATE as f32));
         s.radio.scan_paused = paused;
