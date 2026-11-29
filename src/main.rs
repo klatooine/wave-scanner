@@ -171,8 +171,29 @@ fn main() -> anyhow::Result<()> {
                     .with_min_inner_size([1100.0, 700.0]),
                 ..Default::default()
             };
-            eframe::run_native("wave-scanner", opts, Box::new(move |cc| { let mut app = ui::app::App::new(cc, cfg); app.open(page.as_deref(), start, freq); Ok(Box::new(app)) }))
+            // Closing the window while something is armed keeps the app in the tray (see
+            // ui/tray.rs): the engine comes back here, runs without a window until the tray
+            // says Show (a new window on the same engine) or Quit.
+            let mut engine: Option<Box<engine::Engine>> = None;
+            let mut first = true;
+            loop {
+                let (cfg, page, e, opts) = (cfg.clone(), page.clone(), engine.take(), opts.clone());
+                eframe::run_native("wave-scanner", opts, Box::new(move |cc| {
+                    let mut app = ui::app::App::new(cc, cfg, e);
+                    if first { app.open(page.as_deref(), start, freq); }
+                    Ok(Box::new(app))
+                }))
                 .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
+                first = false;
+                let Some(mut eng) = ui::tray::HANDOFF.lock().take() else { break };
+                let mut bg = ui::tray::Background::start(&mut eng, None, true);
+                let exit = bg.exit_rx.recv();
+                bg.shutdown();
+                match exit {
+                    Ok(ui::tray::Exit::Show) => engine = Some(eng),
+                    _ => { crate::okay!("tray", "quit"); break; }
+                }
+            }
         }
         Command::Adsb { seconds } => {
             log::set_echo(true);

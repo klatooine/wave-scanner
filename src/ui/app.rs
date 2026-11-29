@@ -159,7 +159,8 @@ impl Drop for App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config) -> Self {
+    /// `engine`: the one that kept running in the tray while there was no window, if any.
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, engine: Option<Box<Engine>>) -> Self {
         apply(&cc.egui_ctx);
         let tools = check_tools(&cfg);
         for (name, _, p, hint) in &tools {
@@ -175,15 +176,18 @@ impl App {
         let gain_val = cfg.gain_db.unwrap_or(40.2);
         let mut wx_images = crate::modes::weather::find_pngs(&cfg.data_dir.join("meteor"));
         wx_images.truncate(200);
-        let mut engine = Box::new(Engine::new(cfg.clone()));
-        engine.load_arm();
+        let mut engine = engine.unwrap_or_else(|| {
+            let mut e = Box::new(Engine::new(cfg.clone()));
+            e.load_arm();
+            e
+        });
         let map_tiles = crate::map::MapTiles::new(cfg.subdir("tiles"), cfg.map_tilejson.clone());
         let lookups = crate::modes::adsb_info::Lookups::new(cfg.subdir("adsbdb"));
         let acdb = crate::modes::acdb::DbHandle::start(cfg.data_dir.clone());
         engine.shared.lock().weather.images = wx_images;
         crate::okay!("init", "wave-scanner ready — pick a page at the top, then press Start");
         // last: from here on the engine is shared with the ticker thread
-        let bg = Some(super::tray::Background::start(&mut engine, cc.egui_ctx.clone(), true));
+        let bg = Some(super::tray::Background::start(&mut engine, Some(cc.egui_ctx.clone()), true));
         Self {
             recs: crate::recordings::Index::new(&cfg.data_dir),
             player: Default::default(),
@@ -407,7 +411,16 @@ impl App {
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(b) = &mut self.bg { b.shutdown(); }
+        let tray = self.bg.as_ref().is_some_and(|b| b.tray_ok());
         let dir = self.engine.cfg.store_dir();
+        if tray && !super::tray::quit_requested() && self.engine.busy_in_background() {
+            // closed, not quit: keep recording in the tray (main picks the engine up)
+            self.engine.shared.lock().discoveries.save(&dir);
+            crate::okay!("tray", "window closed — still running in the tray (Quit from the tray icon's menu)");
+            let placeholder = Box::new(Engine::placeholder(self.engine.cfg.clone()));
+            *super::tray::HANDOFF.lock() = Some(std::mem::replace(&mut self.engine, placeholder));
+            return;
+        }
         self.engine.shared.lock().discoveries.save(&dir);
     }
 

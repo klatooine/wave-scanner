@@ -103,7 +103,7 @@ flowchart TD
   CLI[command line] --> ENGINE
 ```
 ## One mode at a time
-STARTing a mode stops the running one first (the dongle is released), then a new worker thread opens the source. The engine's tick, called by the interface and the command line, reaps a worker that died and starts armed satellite recordings at AOS (several satellites can be armed, or all of them, optionally only for N passes). When the window gets no frames (hidden on Wayland) a background thread ticks the engine instead, and also keeps the tray icon up to date (green = armed or scheduler running).
+STARTing a mode stops the running one first (the dongle is released), then a new worker thread opens the source. The engine's tick, called by the interface and the command line, reaps a worker that died and starts armed satellite recordings at AOS (several satellites can be armed, or all of them, optionally only for N passes). When the window gets no frames (hidden on Wayland) a background thread ticks the engine instead, and also keeps the tray icon up to date (green = armed or scheduler running). Closing the window while something is armed keeps the app in the tray: the engine is handed back to main and keeps running without a window until Show (new window, same engine) or Quit in the tray menu.
 ```mermaid
 flowchart LR
   START([START pressed]) --> STOP[stop the running worker<br>max 4 s]

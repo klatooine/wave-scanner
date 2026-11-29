@@ -18,6 +18,10 @@
 - **Tray icon**: a satellite in the tray (waybar), green while something is armed or the
   overnight scheduler runs, grey otherwise. Tooltip: what is armed and the next pass. Menu:
   show the window, disarm all, stop the scheduler, quit.
+- **Closing the window keeps it in the tray** while something is armed, the overnight scheduler
+  runs or a pass is being recorded: recording carries on without a window. Left click on the
+  icon (or "Show wave-scanner") opens the window again; "Quit" in the icon's menu quits. With
+  nothing armed, closing the window quits as before.
 - **Delete recordings** on the Recordings page: "Delete…" on a recording, or "Delete the N
   shown…" for everything the filters show. Files (audio and IQ) go to the desktop trash, after
   a confirmation.

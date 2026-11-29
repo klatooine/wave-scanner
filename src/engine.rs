@@ -35,6 +35,9 @@ pub struct Engine {
     pub arm_run: crate::arm::ArmRun,
     /// write `arm` to armed.json when it changes (the interface; not the command line)
     arm_persist: bool,
+    /// a placeholder left behind when the real engine moves on (window closed to the tray):
+    /// dropping it must not stop or save anything
+    inert: bool,
     /// Overnight scheduler (satellite passes + airband), when running.
     pub sched: Option<crate::sched::Scheduler>,
 }
@@ -54,6 +57,7 @@ impl Engine {
             arm: Default::default(),
             arm_run: Default::default(),
             arm_persist: false,
+            inert: false,
             sched: None,
         };
         e.reload_orbits(true);
@@ -266,8 +270,24 @@ impl Engine {
     pub fn cfg_data_dir(&self) -> std::path::PathBuf { self.cfg.data_dir.clone() }
 }
 
+impl Engine {
+    /// An empty engine that does nothing, not even on drop (see `inert`).
+    pub fn placeholder(cfg: Config) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(Shared::default())), orbit: Arc::new(Mutex::new(OrbitState::default())), cfg,
+            worker: None, arm: Default::default(), arm_run: Default::default(), arm_persist: false, inert: true, sched: None,
+        }
+    }
+
+    /// Something would be lost by quitting: armed satellites, the scheduler, or a capture.
+    pub fn busy_in_background(&self) -> bool {
+        self.arm.any() || self.sched.is_some() || self.is_running(ModeKind::Weather)
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
+        if self.inert { return; }
         self.stop_schedule();
         self.shared.lock().discoveries.save(&self.cfg.store_dir());
         self.stop();

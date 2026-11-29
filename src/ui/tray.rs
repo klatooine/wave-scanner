@@ -5,6 +5,11 @@
 //! runs, grey otherwise. Its tooltip says what is armed and the next pass; its menu shows the
 //! window, disarms, stops the scheduler or quits.
 //!
+//! Closing the window while something is armed (or the scheduler or a capture runs) keeps the
+//! app in the tray: the window's `on_exit` hands the engine over through `HANDOFF`, `main`
+//! keeps ticking it here without a window, and "Show" (or a left click on the icon) opens a
+//! new window on the same engine. "Quit" in the tray menu really quits.
+//!
 //! The ticker: the engine's tick (which starts armed captures at AOS and drives the scheduler)
 //! normally runs from the interface's frame. A window on a hidden workspace or minimised gets
 //! no frames on Wayland, so armed passes would be missed. This thread ticks the engine whenever
@@ -21,10 +26,24 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
+    Show,
     DisarmAll,
     StopScheduler,
     Quit,
 }
+
+/// What the tray asks `main` to do while there is no window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Exit {
+    Show,
+    Quit,
+}
+
+/// The engine, on its way from a closed window back to `main` (kept running in the tray).
+pub static HANDOFF: Mutex<Option<Box<Engine>>> = Mutex::new(None);
+/// "Quit" was chosen in the tray: closing the window must not keep the app in the tray.
+static QUIT: AtomicBool = AtomicBool::new(false);
+pub fn quit_requested() -> bool { QUIT.load(Ordering::Relaxed) }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Status {
@@ -86,7 +105,6 @@ pub fn satellite_icon(on: bool) -> ksni::Icon {
 
 struct Tray {
     status: Status,
-    ctx: egui::Context,
     tx: Sender<Action>,
 }
 
@@ -99,12 +117,12 @@ impl ksni::Tray for Tray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip { title: "wave-scanner".into(), description: self.status.lines.join("\n"), ..Default::default() }
     }
-    fn activate(&mut self, _x: i32, _y: i32) { show(&self.ctx); }
+    fn activate(&mut self, _x: i32, _y: i32) { let _ = self.tx.send(Action::Show); }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
         let mut v: Vec<ksni::MenuItem<Self>> = self.status.lines.iter().map(|l| StandardItem { label: l.clone(), enabled: false, ..Default::default() }.into()).collect();
         v.push(MenuItem::Separator);
-        v.push(StandardItem { label: "Show wave-scanner".into(), activate: Box::new(|t: &mut Self| show(&t.ctx)), ..Default::default() }.into());
+        v.push(StandardItem { label: "Show wave-scanner".into(), activate: Box::new(|t: &mut Self| { let _ = t.tx.send(Action::Show); }), ..Default::default() }.into());
         if self.status.armed {
             v.push(StandardItem { label: "Disarm all satellites".into(), activate: Box::new(|t: &mut Self| { let _ = t.tx.send(Action::DisarmAll); }), ..Default::default() }.into());
         }
@@ -136,24 +154,32 @@ pub struct Background {
     pub ui_tick: Arc<Mutex<Instant>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// the icon is up (a StatusNotifierItem host took it)
+    tray_ok: Arc<AtomicBool>,
+    /// Show / Quit from the tray when there is no window (`ctx` was None)
+    pub exit_rx: Receiver<Exit>,
 }
 
 impl Background {
     /// Start the ticker and the tray icon. `engine` must stay where it is (boxed) until
-    /// `shutdown` has returned.
-    pub fn start(engine: &mut Engine, ctx: egui::Context, tray: bool) -> Self {
+    /// `shutdown` has returned. `ctx`: the window, or None when running in the tray only.
+    pub fn start(engine: &mut Engine, ctx: Option<egui::Context>, tray: bool) -> Self {
         let frame_lock = Arc::new(Mutex::new(()));
         let ui_tick = Arc::new(Mutex::new(Instant::now()));
         let stop = Arc::new(AtomicBool::new(false));
         let ptr = EnginePtr(engine as *mut Engine);
         let (tx, rx) = unbounded();
-        let (fl, ut, st) = (frame_lock.clone(), ui_tick.clone(), stop.clone());
+        let (exit_tx, exit_rx) = unbounded();
+        let tray_ok = Arc::new(AtomicBool::new(false));
+        let (fl, ut, st, ok) = (frame_lock.clone(), ui_tick.clone(), stop.clone(), tray_ok.clone());
         let handle = std::thread::Builder::new().name("ticker".into()).spawn(move || {
             let ptr = ptr;
-            run(ptr, fl, ut, st, ctx, tx, rx, tray);
+            run(ptr, fl, ut, st, ctx, tx, rx, tray, ok, exit_tx);
         }).ok();
-        Self { frame_lock, ui_tick, stop, handle }
+        Self { frame_lock, ui_tick, stop, handle, tray_ok, exit_rx }
     }
+
+    pub fn tray_ok(&self) -> bool { self.tray_ok.load(Ordering::Relaxed) }
 
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -166,14 +192,14 @@ impl Drop for Background {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(ptr: EnginePtr, frame_lock: Arc<Mutex<()>>, ui_tick: Arc<Mutex<Instant>>, stop: Arc<AtomicBool>, ctx: egui::Context, tx: Sender<Action>, rx: Receiver<Action>, tray: bool) {
+fn run(ptr: EnginePtr, frame_lock: Arc<Mutex<()>>, ui_tick: Arc<Mutex<Instant>>, stop: Arc<AtomicBool>, ctx: Option<egui::Context>, tx: Sender<Action>, rx: Receiver<Action>, tray: bool, tray_ok: Arc<AtomicBool>, exit_tx: Sender<Exit>) {
     use ksni::blocking::TrayMethods;
     let mut handle = None;
     let mut last = Status::default();
     if tray {
         let st = { let _g = frame_lock.lock(); status_of(unsafe { &*ptr.0 }) };
-        match (Tray { status: st.clone(), ctx: ctx.clone(), tx: tx.clone() }).spawn() {
-            Ok(h) => { handle = Some(h); last = st; }
+        match (Tray { status: st.clone(), tx: tx.clone() }).spawn() {
+            Ok(h) => { handle = Some(h); last = st; tray_ok.store(true, Ordering::Relaxed); }
             Err(e) => crate::warn!("tray", "no tray icon: {e} (needs a StatusNotifierItem host, e.g. waybar's tray)"),
         }
     }
@@ -186,16 +212,19 @@ fn run(ptr: EnginePtr, frame_lock: Arc<Mutex<()>>, ui_tick: Arc<Mutex<Instant>>,
         // SAFETY: see EnginePtr
         let eng = unsafe { &mut *ptr.0 };
         while let Ok(a) = rx.try_recv() {
-            match a {
-                Action::DisarmAll => { eng.disarm_all(); crate::info!("tray", "auto-capture disarmed"); }
-                Action::StopScheduler => eng.stop_schedule(),
-                Action::Quit => {
+            match (a, &ctx) {
+                (Action::DisarmAll, _) => { eng.disarm_all(); crate::info!("tray", "auto-capture disarmed"); }
+                (Action::StopScheduler, _) => eng.stop_schedule(),
+                (Action::Show, Some(ctx)) => show(ctx),
+                (Action::Quit, Some(ctx)) => {
+                    QUIT.store(true, Ordering::Relaxed);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    ctx.request_repaint();
                     quit_at = Some(Instant::now());
                 }
+                (Action::Show, None) => { let _ = exit_tx.send(Exit::Show); }
+                (Action::Quit, None) => { QUIT.store(true, Ordering::Relaxed); let _ = exit_tx.send(Exit::Quit); }
             }
-            ctx.request_repaint();
+            if let Some(c) = &ctx { c.request_repaint(); }
         }
         // the window got no frame to close itself in (hidden on Wayland): tidy up and exit
         if quit_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
