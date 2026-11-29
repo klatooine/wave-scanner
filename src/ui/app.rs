@@ -100,7 +100,8 @@ pub struct LogForm { pub filter: String, pub min_level: usize, pub autoscroll: b
 pub struct InspectForm { pub step_hz: f64, pub auto_centre: bool, pub tab: u8, pub hex_mode: u8, pub last_centre: Option<Instant>, pub came_from: Page }
 
 pub struct App {
-    pub engine: Engine,
+    /// boxed so the background ticker can hold on to it (see ui/tray.rs)
+    pub engine: Box<Engine>,
     pub recs: crate::recordings::Index,
     pub player: crate::recordings::Player,
     pub rec_filter: crate::recordings::Filter,
@@ -108,6 +109,8 @@ pub struct App {
     pub rec_tag_input: String,
     pub rec_limit: usize,
     pub rec_volume: f32,
+    /// recordings waiting for "Move to trash?" to be confirmed
+    pub rec_delete: Option<Vec<String>>,
     pub sched_until: String,
     pub acars: crate::msglog::AcarsIndex,
     pub atc: crate::modes::atc::AtcTable,
@@ -146,6 +149,13 @@ pub struct App {
     pub map_cache: crate::map::ShapeCache,
     pub t0: Instant,
     pub tools: Vec<(String, String, Option<PathBuf>, &'static str)>,
+    /// tray icon + engine ticks while the window gets no frames
+    pub bg: Option<super::tray::Background>,
+}
+
+impl Drop for App {
+    // the ticker uses the engine: stop it first
+    fn drop(&mut self) { if let Some(b) = &mut self.bg { b.shutdown(); } }
 }
 
 impl App {
@@ -165,12 +175,15 @@ impl App {
         let gain_val = cfg.gain_db.unwrap_or(40.2);
         let mut wx_images = crate::modes::weather::find_pngs(&cfg.data_dir.join("meteor"));
         wx_images.truncate(200);
-        let engine = Engine::new(cfg.clone());
+        let mut engine = Box::new(Engine::new(cfg.clone()));
+        engine.load_arm();
         let map_tiles = crate::map::MapTiles::new(cfg.subdir("tiles"), cfg.map_tilejson.clone());
         let lookups = crate::modes::adsb_info::Lookups::new(cfg.subdir("adsbdb"));
         let acdb = crate::modes::acdb::DbHandle::start(cfg.data_dir.clone());
         engine.shared.lock().weather.images = wx_images;
         crate::okay!("init", "wave-scanner ready — pick a page at the top, then press Start");
+        // last: from here on the engine is shared with the ticker thread
+        let bg = Some(super::tray::Background::start(&mut engine, cc.egui_ctx.clone(), true));
         Self {
             recs: crate::recordings::Index::new(&cfg.data_dir),
             player: Default::default(),
@@ -179,6 +192,7 @@ impl App {
             rec_tag_input: String::new(),
             rec_limit: 200,
             rec_volume: 1.0,
+            rec_delete: None,
             sched_until: "07:00".into(),
             acars: Default::default(),
             atc: crate::modes::atc::AtcTable::load(&cfg.data_dir),
@@ -217,6 +231,7 @@ impl App {
             map_cache: Default::default(),
             t0: Instant::now(),
             tools,
+            bg,
         }
     }
 
@@ -305,7 +320,6 @@ impl App {
                 if let Some(k) = self.engine.active_kind() {
                     let b = egui::Button::new(RichText::new("■  Stop").color(RED).font(bold(13.0))).fill(Color32::TRANSPARENT).stroke(egui::Stroke::new(1.0, RED)).corner_radius(6.0);
                     if ui.add(b).on_hover_text("stop the receiver").clicked() {
-                        if k == ModeKind::Weather { self.engine.armed = None; }
                         self.engine.stop_schedule();
                         self.engine.stop();
                     }
@@ -392,13 +406,18 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(b) = &mut self.bg { b.shutdown(); }
         let dir = self.engine.cfg.store_dir();
         self.engine.shared.lock().discoveries.save(&dir);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // the background ticker touches the engine only while it holds this
+        let lock = self.bg.as_ref().map(|b| b.frame_lock.clone());
+        let _frame = lock.as_ref().map(|l| l.lock());
         self.engine.tick();
+        if let Some(b) = &self.bg { *b.ui_tick.lock() = Instant::now(); }
         self.hotkeys(&ctx);
         self.update_textures(&ctx);
         egui::Panel::top("hdr")

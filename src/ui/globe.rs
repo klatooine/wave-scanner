@@ -207,8 +207,9 @@ pub fn satellites_panel(app: &mut crate::ui::app::App, ui: &mut egui::Ui) {
             visible: s.look(&obs, &now).is_some_and(|l| l.el > 0.0),
         })
     }).collect();
+    arm_bar(app, ui);
+    ui.add_space(4.0);
     let tiles = if app.engine.cfg.map_enabled { Some(&app.map_tiles) } else { None };
-    let armed_norad = app.engine.armed.as_ref().and_then(|a| SATS.get(a.sat_index)).map(|s| s.norad);
     ui.horizontal_top(|ui| {
         let side = (ui.available_width() * 0.42).clamp(260.0, 440.0);
         if let Some(k) = globe(ui, side, &gs, (obs.lat, obs.lon), tiles) {
@@ -235,21 +236,11 @@ pub fn satellites_panel(app: &mut crate::ui::app::App, ui: &mut egui::Ui) {
                         Some(p) => { ui.label(RichText::new(format!("{} · {:.0}°", crate::ui::time::day_hm(&p.aos), p.max_el)).size(11.5)).on_hover_text(format!("rises in {}", crate::ui::time::until(&p.aos))); }
                         None => { ui.label(RichText::new("—").color(GREEN_DIM)); }
                     }
-                    let is_armed = armed_norad == Some(info.norad);
+                    let is_armed = app.engine.arm.is_armed(info.name);
                     let txt = if is_armed { "● armed" } else { "arm" };
-                    let b = ui.add_enabled(loaded.is_some(), egui::Button::new(RichText::new(txt).size(11.5).color(if is_armed { PANEL2 } else { CYAN })).fill(if is_armed { CYAN } else { PANEL2 }).small())
-                        .on_hover_text("record this satellite's next pass automatically (Doppler-corrected); keep the app open. Only one satellite can be armed at a time.");
-                    if b.clicked() {
-                        if is_armed {
-                            app.engine.armed = None;
-                        } else {
-                            app.engine.armed = Some(crate::modes::weather::Params {
-                                sat_index: i, freq_hz: info.freqs_mhz[0] * 1e6, baud: if app.wx.baud80 { 80_000 } else { 72_000 }, oqpsk: app.wx.oqpsk,
-                                record: true, auto_decode: app.wx.auto_decode, until: None,
-                            });
-                            crate::okay!("sat", "auto-capture armed for {} ({:.3} MHz)", info.name, info.freqs_mhz[0]);
-                        }
-                    }
+                    let b = ui.add_enabled(loaded.is_some() && !app.engine.arm.all, egui::Button::new(RichText::new(txt).size(11.5).color(if is_armed { PANEL2 } else { CYAN })).fill(if is_armed { CYAN } else { PANEL2 }).small())
+                        .on_hover_text("record this satellite's passes automatically (Doppler-corrected) while the app is open. Arm as many as you like; when two passes overlap the higher one is recorded.");
+                    if b.clicked() { app.engine.set_armed(info.name, !is_armed); }
                     ui.end_row();
                 }
             });
@@ -260,4 +251,40 @@ pub fn satellites_panel(app: &mut crate::ui::app::App, ui: &mut egui::Ui) {
             ui.label(RichText::new("Meteor passes are decoded into images; the others are saved as a 48 kHz I/Q WAV (and audio for FM satellites) in ~/wave-scanner-data/satellites. Amateur satellites need a 2 m / 70 cm antenna outdoors; signals are weak and last 5–15 minutes.").size(11.0).color(GREEN_DIM));
         });
     });
+}
+
+/// Above the satellite table: arm all, how many passes, min elevation, what is next.
+fn arm_bar(app: &mut crate::ui::app::App, ui: &mut egui::Ui) {
+    use egui::RichText;
+    ui.horizontal_wrapped(|ui| {
+        let mut all = app.engine.arm.all;
+        if ui.checkbox(&mut all, RichText::new("Arm all satellites").color(CYAN).strong())
+            .on_hover_text("record every satellite's passes above the minimum elevation, overlaps going to the higher pass").changed() {
+            app.engine.set_arm_all(all);
+        }
+        let mut changed = false;
+        ui.label(RichText::new("stop after").size(11.5).color(GREEN_DIM));
+        changed |= ui.add(egui::DragValue::new(&mut app.engine.arm.max_passes).range(0..=50).custom_formatter(|v, _| if v < 0.5 { "no limit".into() } else { format!("{v:.0} passes") }))
+            .on_hover_text("disarm by itself after this many recorded passes (0 = no limit); applies to every armed satellite").changed();
+        ui.label(RichText::new("min elevation").size(11.5).color(GREEN_DIM));
+        changed |= ui.add(egui::DragValue::new(&mut app.engine.arm.min_el).range(0.0..=80.0).suffix("°").fixed_decimals(0))
+            .on_hover_text("skip passes lower than this (low passes rarely give anything)").changed();
+        if changed { app.engine.save_arm(); }
+        if app.engine.arm.any() && ui.small_button("Disarm all").clicked() { app.engine.disarm_all(); }
+    });
+    let line = if app.engine.sched.is_some() {
+        "auto-capture paused while the overnight scheduler runs".to_string()
+    } else if !app.engine.arm.any() {
+        "nothing armed".to_string()
+    } else {
+        let done = app.engine.arm_run.done;
+        let max = app.engine.arm.max_passes;
+        let count = if max > 0 { format!(" · {done} of {max} recorded") } else if done > 0 { format!(" · {done} recorded") } else { String::new() };
+        match app.engine.arm_next() {
+            Some(p) if p.aos <= chrono::Utc::now() => format!("recording {} now (max {:.0}°){count}", p.sat, p.max_el),
+            Some(p) => format!("next: {} {} · max {:.0}°{count}", p.sat, crate::ui::time::day_hm(&p.aos), p.max_el),
+            None => format!("armed, but no pass above {:.0}° in the next 36 h{count}", app.engine.arm.min_el),
+        }
+    };
+    ui.label(RichText::new(line).size(11.5).color(if app.engine.arm.any() { GREEN } else { GREEN_DIM }));
 }

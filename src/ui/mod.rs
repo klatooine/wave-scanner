@@ -5,4 +5,5 @@ pub mod pages;
 pub mod signals;
 pub mod theme;
 pub mod time;
+pub mod tray;
 pub mod widgets;

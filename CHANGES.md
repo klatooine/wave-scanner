@@ -1,5 +1,30 @@
 # wave-scanner — changes
 
+## 29 Nov, night: arm several satellites, tray icon, delete recordings, installed
+
+- **Why the armed recordings went wrong.** Only one satellite could be armed at a time, and
+  arming another one silently replaced it. On the 29th Meteor-M2 4 was armed at 13:18:15 and
+  ISS one second later, so only ISS passes were recorded (four of them) and the Meteor passes
+  were skipped. Also, armed captures were started from the window's frame, and a window on a
+  hidden workspace gets no frames on Wayland, so a pass could be missed while the window was
+  out of sight.
+- **Arm as many satellites as you like** (Satellites page, "arm" per satellite), or **Arm all
+  satellites**, with "stop after N passes" (0 = no limit) and a minimum elevation. Overlapping
+  passes go to the higher one. What is armed is kept in `armed.json` and comes back when the
+  app restarts. Stopping a capture no longer disarms; "Disarm all" does. Armed captures wait
+  while the overnight scheduler runs. `record-pass` uses the same code.
+- **Engine ticks in the background** when the window gets no frames, so armed passes and the
+  scheduler run with the window hidden.
+- **Tray icon**: a satellite in the tray (waybar), green while something is armed or the
+  overnight scheduler runs, grey otherwise. Tooltip: what is armed and the next pass. Menu:
+  show the window, disarm all, stop the scheduler, quit.
+- **Delete recordings** on the Recordings page: "Delete…" on a recording, or "Delete the N
+  shown…" for everything the filters show. Files (audio and IQ) go to the desktop trash, after
+  a confirmation.
+- **Installed**: `contrib/install.sh` builds the release binary into `~/.local/bin`, adds a
+  launcher entry with an icon (`wave-scanner` in the app launcher) and the scheduler's systemd
+  user unit, which now runs `~/.local/bin/wave-scanner`.
+
 ## 28 Nov, night: overnight scheduler, recordings, plane → controller, more decoders
 
 - **Overnight scheduler.** Records every good satellite pass by itself and, in between, scans

@@ -31,6 +31,8 @@ flate2 = "1.1.11"
 chrono-tz = "0.10.4"
 iana-time-zone = "0.1.65"
 libc = "0.2.191"
+# tray icon (StatusNotifierItem over D-Bus), no tokio
+ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=wave-scanner
+GenericName=SDR scanner
+Comment=RTL-SDR scanner: spectrum, airband, ADS-B, satellites, recordings
+Exec=wave-scanner gui
+Icon=wave-scanner
+Terminal=false
+Categories=AudioVideo;HamRadio;
+Keywords=sdr;rtl-sdr;radio;scanner;satellite;meteor;adsb;airband;
+StartupWMClass=wave-scanner

@@ -30,8 +30,11 @@ pub struct Engine {
     pub orbit: Arc<Mutex<OrbitState>>,
     pub cfg: Config,
     worker: Option<Worker>,
-    /// Auto-record: start Meteor capture at the next AOS.
-    pub armed: Option<modes::weather::Params>,
+    /// Auto-capture: which satellites' passes to record by themselves (saved in armed.json).
+    pub arm: crate::arm::ArmConfig,
+    pub arm_run: crate::arm::ArmRun,
+    /// write `arm` to armed.json when it changes (the interface; not the command line)
+    arm_persist: bool,
     /// Overnight scheduler (satellite passes + airband), when running.
     pub sched: Option<crate::sched::Scheduler>,
 }
@@ -48,7 +51,9 @@ impl Engine {
             orbit: Arc::new(Mutex::new(OrbitState::default())),
             cfg,
             worker: None,
-            armed: None,
+            arm: Default::default(),
+            arm_run: Default::default(),
+            arm_persist: false,
             sched: None,
         };
         e.reload_orbits(true);
@@ -169,33 +174,82 @@ impl Engine {
         if stale {
             self.reload_orbits(true);
         }
-        if let Some(armed) = self.armed.clone() {
-            let next = {
-                let o = self.orbit.lock();
-                let name = orbit::SATS[armed.sat_index].name;
-                o.passes.iter().find(|p| p.sat == name && p.los > chrono::Utc::now()).cloned()
-            };
-            if let Some(p) = next {
-                let now = chrono::Utc::now();
-                if now >= p.aos - chrono::Duration::seconds(20) && !self.is_running(ModeKind::Weather) {
-                    crate::okay!("meteor", "AOS {} — auto capture (max el {:.0}°)", p.sat, p.max_el);
-                    let mut params = armed.clone();
-                    params.until = Some(p.los + chrono::Duration::seconds(10));
-                    self.start(StartParams::Weather(params));
-                }
-            }
-            self.shared.lock().weather.armed = true;
-        } else {
-            self.shared.lock().weather.armed = false;
-        }
+        self.tick_arm();
         if let Some(mut s) = self.sched.take() {
             if s.tick(self) { self.sched = Some(s); }
         }
     }
 
-    /// Start the overnight scheduler (stops whatever runs now).
+    /// Armed passes: start the capture at AOS (the capture stops itself at LOS), count it when
+    /// it ends, disarm after `max_passes`. Paused while the overnight scheduler runs.
+    fn tick_arm(&mut self) {
+        let active = self.arm.any() && self.sched.is_none();
+        self.shared.lock().weather.armed = active;
+        if !active { return; }
+        if let Some(cur) = self.arm_run.current.clone() {
+            if self.is_running(ModeKind::Weather) { return; }
+            self.arm_run.current = None;
+            self.arm_run.done += 1;
+            crate::okay!("sat", "{} pass done ({} recorded while armed)", cur.sat, self.arm_run.done);
+            if self.arm.max_passes > 0 && self.arm_run.done >= self.arm.max_passes {
+                crate::okay!("sat", "{} pass(es) recorded — auto-capture disarmed", self.arm_run.done);
+                self.disarm_all();
+                return;
+            }
+        }
+        // a capture started by hand on the Satellites page is left alone
+        if self.is_running(ModeKind::Weather) { return; }
+        let now = chrono::Utc::now();
+        let passes = self.orbit.lock().passes.clone();
+        let Some(p) = self.arm_run.due(&self.arm, &passes, now) else { return };
+        self.arm_run.started.insert(crate::arm::ArmRun::key(&p));
+        let Some(i) = crate::sched::sat_index(&p.sat) else { return };
+        crate::okay!("sat", "AOS {} — auto capture (max el {:.0}°, LOS {})", p.sat, p.max_el, p.los.with_timezone(&chrono::Local).format("%H:%M:%S"));
+        let params = self.arm.params(i, p.los + chrono::Duration::seconds(10));
+        self.arm_run.current = Some(p);
+        self.start(StartParams::Weather(params));
+    }
+
+    /// Arm what was armed when the app last ran (the interface does this; the command line doesn't).
+    pub fn load_arm(&mut self) {
+        self.arm_persist = true;
+        self.arm = crate::arm::ArmConfig::load(&self.cfg.store_dir());
+        if self.arm.any() { crate::okay!("sat", "auto-capture still armed: {}", self.arm.describe()); }
+    }
+
+    /// Keep the auto-capture choice for the next start of the app.
+    pub fn save_arm(&self) { if self.arm_persist { self.arm.save(&self.cfg.store_dir()); } }
+
+    pub fn set_armed(&mut self, sat: &str, on: bool) {
+        self.arm.set(sat, on);
+        if on { crate::okay!("sat", "auto-capture armed: {}", self.arm.describe()); } else { crate::info!("sat", "{sat} disarmed"); }
+        self.save_arm();
+    }
+
+    pub fn set_arm_all(&mut self, on: bool) {
+        self.arm.all = on;
+        if on {
+            self.arm_run.done = 0;
+            crate::okay!("sat", "auto-capture armed: {}", self.arm.describe());
+        }
+        self.save_arm();
+    }
+
+    pub fn disarm_all(&mut self) {
+        self.arm.all = false;
+        self.arm.sats.clear();
+        self.arm_run.done = 0;
+        self.save_arm();
+    }
+
+    /// The next pass auto-capture will record (or the one it records now).
+    pub fn arm_next(&self) -> Option<Pass> {
+        if !self.arm.any() { return None; }
+        self.arm_run.next(&self.arm, &self.orbit.lock().passes, chrono::Utc::now())
+    }
+
+    /// Start the overnight scheduler (stops whatever runs now). Armed satellites wait until it ends.
     pub fn start_schedule(&mut self, cfg: crate::sched::SchedConfig, until: Option<chrono::DateTime<chrono::Utc>>) {
-        self.armed = None;
         self.stop_schedule();
         self.stop();
         let mut s = crate::sched::Scheduler::new(cfg, until, &self.cfg.store_dir());

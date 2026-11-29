@@ -12,6 +12,7 @@ mod engine;
 mod modes;
 mod msglog;
 mod recordings;
+mod arm;
 mod sched;
 mod orbit;
 mod sdr;
@@ -289,21 +290,14 @@ fn main() -> anyhow::Result<()> {
             let mut cfg = cfg.clone();
             if gain.is_some() { cfg.gain_db = gain; }
             let mut eng = engine::Engine::new(cfg.clone());
-            let params = modes::weather::Params {
-                sat_index: i, freq_hz: freq.unwrap_or(info.freqs_mhz[0]) * 1e6, baud: 72_000, oqpsk: true,
-                record: true, auto_decode: true, until: None,
-            };
-            let mut done = 0;
-            let mut was_running = false;
+            // the engine's auto-capture does the waiting: AOS → record → LOS, `count` times
+            eng.arm = arm::ArmConfig { sats: vec![info.name.to_string()], min_el, max_passes: count, ..Default::default() };
+            if let Some(f) = freq { eng.arm.freqs.insert(info.name.to_string(), f); }
             let mut last_note = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+            let mut was_running = false;
+            let mut done = 0;
             loop {
-                // arm only for passes high enough; the engine starts the capture at AOS and stops at LOS
-                let next = {
-                    let o = eng.orbit.lock();
-                    o.passes.iter().find(|p| p.sat == info.name && p.los > chrono::Utc::now() && p.max_el >= min_el).cloned()
-                };
-                eng.armed = next.as_ref().map(|_| params.clone());
-                if let Some(p) = &next {
+                if let Some(p) = eng.arm_next() {
                     if last_note.elapsed().as_secs() >= 600 {
                         last_note = std::time::Instant::now();
                         println!("next {} pass: {} → {} (max {:.0}°)", info.name, p.aos.with_timezone(&chrono::Local).format("%H:%M:%S"), p.los.with_timezone(&chrono::Local).format("%H:%M:%S"), p.max_el);
@@ -313,15 +307,14 @@ fn main() -> anyhow::Result<()> {
                 let running = eng.is_running(state::ModeKind::Weather);
                 if was_running && !running {
                     done += 1;
-                    let s = eng.shared.lock();
-                    if let Some(e) = &s.last_error { eprintln!("capture failed: {e}"); }
-                    drop(s);
-                    if done >= count { break; }
+                    if let Some(e) = &eng.shared.lock().last_error { eprintln!("capture failed: {e}"); }
                 }
                 was_running = running;
+                // the engine disarms itself after `count` passes
+                if !eng.arm.any() || done >= count { break; }
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            eng.armed = None;
+            eng.arm = Default::default();
             // let SatDump finish
             std::thread::sleep(std::time::Duration::from_secs(2));
             while eng.shared.lock().weather.decoding { std::thread::sleep(std::time::Duration::from_secs(1)); }

@@ -3,8 +3,8 @@ use super::*;
 pub fn weather(app: &mut App, ui: &mut egui::Ui) {
     widgets::header(ui, "04", "Meteor-M weather satellites", "Russian polar satellites send live Earth images (LRPT) on 137 MHz as they pass overhead, ~4–6 times a day");
     let running = app.engine.is_running(ModeKind::Weather);
-    let armed = app.engine.armed.is_some();
     let sat_info = &SATS[app.wx.sat];
+    let armed = app.engine.arm.is_armed(sat_info.name);
     let params = |app: &App| modes::weather::Params {
         sat_index: app.wx.sat,
         freq_hz: SATS[app.wx.sat].freqs_mhz[app.wx.freq_idx.min(SATS[app.wx.sat].freqs_mhz.len() - 1)] * 1e6,
@@ -55,15 +55,27 @@ pub fn weather(app: &mut App, ui: &mut egui::Ui) {
                 p.until = passes.iter().find(|x| x.sat == sat_info.name && x.aos <= now && x.los > now).map(|x| x.los);
                 app.start(StartParams::Weather(p));
             } else {
-                app.engine.armed = None;
+                // stops this capture; armed satellites stay armed for their next passes
                 app.engine.stop();
             }
         }
-        let arm_txt = if armed { "● Armed: waits for the satellite (click to disarm)" } else { "○ Auto-capture next pass" };
+        let all = app.engine.arm.all;
+        let arm_txt = if all { "● Armed: all satellites (click to disarm all)" } else if armed { "● Armed: waits for the satellite (click to disarm)" } else { "○ Auto-capture its passes" };
         let b = egui::Button::new(RichText::new(arm_txt).color(if armed { ON_ACCENT } else { CYAN })).fill(if armed { CYAN } else { PANEL2 }).stroke(egui::Stroke::new(1.0, ACCENT_LINE));
-        if ui.add(b).on_hover_text("starts recording when the satellite rises, stops when it sets, then decodes. Keep the app open.").clicked() {
-            app.engine.armed = if armed { None } else { Some(params(app)) };
-            if !armed { crate::okay!("meteor", "auto-capture armed for {}", sat_info.name); }
+        if ui.add(b).on_hover_text("records every pass of this satellite by itself: starts when it rises, stops when it sets, then decodes. Several satellites can be armed at once (table below). Keep the app open.").clicked() {
+            if all {
+                app.engine.set_arm_all(false);
+            } else {
+                if !armed {
+                    let p = params(app);
+                    let a = &mut app.engine.arm;
+                    a.baud80 = p.baud == 80_000;
+                    a.oqpsk = p.oqpsk;
+                    a.auto_decode = p.auto_decode;
+                    if app.wx.freq_idx > 0 { a.freqs.insert(sat_info.name.to_string(), p.freq_hz / 1e6); } else { a.freqs.remove(sat_info.name); }
+                }
+                app.engine.set_armed(sat_info.name, !armed);
+            }
         }
         ui.separator();
         ui.add_enabled_ui(!running, |ui| {
@@ -334,14 +346,10 @@ pub(crate) fn pass_details(app: &mut App, ui: &mut egui::Ui, p: &crate::orbit::P
         if p.aos > chrono::Utc::now() {
             let idx = SATS.iter().position(|s| s.name == p.sat);
             if let Some(i) = idx {
-                if ui.button(RichText::new("○ Capture this satellite's next pass").color(CYAN)).clicked() {
+                if ui.button(RichText::new("○ Capture this satellite's passes").color(CYAN)).clicked() {
                     app.wx.sat = i;
                     app.wx.freq_idx = 0;
-                    app.engine.armed = Some(modes::weather::Params {
-                        sat_index: i, freq_hz: SATS[i].freqs_mhz[0] * 1e6, baud: if app.wx.baud80 { 80_000 } else { 72_000 },
-                        oqpsk: app.wx.oqpsk, record: true, auto_decode: true, until: None,
-                    });
-                    crate::okay!("meteor", "auto-capture armed for {}", p.sat);
+                    app.engine.set_armed(SATS[i].name, true);
                 }
             }
         }

@@ -178,6 +178,27 @@ impl Index {
         self.scanned = Some(std::time::Instant::now());
     }
 
+    /// Delete recordings (by `rel`): their files, audio and IQ twins included, go to the desktop
+    /// trash, so a mistake can be undone from the file manager. Returns how many files went.
+    pub fn delete(&mut self, rels: &[String]) -> usize {
+        let mut n = 0;
+        for rel in rels {
+            let Some(r) = self.recs.iter().find(|r| &r.rel == rel).cloned() else { continue };
+            for f in r.files() {
+                match trash(&f) {
+                    Ok(()) => { n += 1; self.cache.remove(&f); }
+                    Err(e) => crate::warn!("recs", "could not delete {}: {e}", f.display()),
+                }
+            }
+            self.meta.remove(rel);
+        }
+        self.save_meta();
+        let gone: BTreeSet<&String> = rels.iter().collect();
+        self.recs.retain(|r| !gone.contains(&r.rel));
+        crate::info!("recs", "{} recording(s) moved to the trash ({n} file(s))", rels.len());
+        n
+    }
+
     /// Calls recorded per frequency (kHz) since `since` — the "heard here" counts for the ATC picker.
     pub fn heard_khz(&self, since: DateTime<Local>) -> HashMap<u64, u32> {
         let mut m = HashMap::new();
@@ -186,6 +207,49 @@ impl Index {
         }
         m
     }
+}
+
+impl Rec {
+    /// Every file this recording is made of (the audio WAV and its IQ twin).
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.path.clone()];
+        if let Some(q) = &self.iq { if *q != self.path { v.push(q.clone()); } }
+        v.retain(|p| p.exists());
+        v
+    }
+}
+
+/// Move a file to the freedesktop trash (`~/.local/share/Trash`); remove it outright when the
+/// trash is on another file system.
+pub fn trash(p: &Path) -> std::io::Result<()> {
+    let p = std::fs::canonicalize(p)?;
+    let root = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
+        .map(|d| d.join("Trash"));
+    if let Some(root) = root {
+        let (files, info) = (root.join("files"), root.join("info"));
+        if std::fs::create_dir_all(&files).is_ok() && std::fs::create_dir_all(&info).is_ok() {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "recording".into());
+            let mut dest = name.clone();
+            let mut i = 1;
+            while files.join(&dest).exists() || info.join(format!("{dest}.trashinfo")).exists() {
+                dest = format!("{name}.{i}");
+                i += 1;
+            }
+            let enc: String = p.to_string_lossy().bytes().map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            }).collect();
+            let ti = format!("[Trash Info]\nPath={enc}\nDeletionDate={}\n", Local::now().format("%Y-%m-%dT%H:%M:%S"));
+            let info_file = info.join(format!("{dest}.trashinfo"));
+            std::fs::write(&info_file, ti)?;
+            match std::fs::rename(&p, files.join(&dest)) {
+                Ok(()) => return Ok(()),
+                Err(_) => { let _ = std::fs::remove_file(&info_file); }
+            }
+        }
+    }
+    std::fs::remove_file(&p)
 }
 
 fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
@@ -383,5 +447,30 @@ mod tests {
         let f = Filter { text: "127.5 am".into(), when: 1, ..Default::default() };
         assert_eq!(ix2.recs.iter().filter(|r| f.matches(r, &ix2.meta(r), now)).count(), 1);
         assert_eq!(ix2.heard_khz(now - chrono::Duration::days(1)).get(&127_500), Some(&1));
+    }
+
+    #[test]
+    fn delete_moves_audio_and_iq_to_the_trash() {
+        let dir = crate::modes::testutil::temp_dir("recs_del");
+        // only this test sets XDG_DATA_HOME; trash() reads it at call time
+        std::env::set_var("XDG_DATA_HOME", dir.join("share"));
+        wav(&dir.join("satellites/20261128_221502_SO-50_436.795MHz.wav"), 1, 0.1);
+        wav(&dir.join("satellites/20261128_221502_SO-50_436.795MHz_iq48k.wav"), 2, 0.1);
+        wav(&dir.join("satellites/20261128_231502_ISS_145.800MHz.wav"), 1, 0.1);
+        let mut ix = Index::new(&dir);
+        ix.rescan();
+        assert_eq!(ix.recs.len(), 2);
+        let so50 = ix.recs.iter().find(|r| r.label.contains("SO")).unwrap().rel.clone();
+        ix.meta_mut(&so50).star = true;
+        assert_eq!(ix.delete(&[so50.clone()]), 2);
+        assert_eq!(ix.recs.len(), 1);
+        assert!(!ix.meta.contains_key(&so50));
+        assert!(!dir.join("satellites/20261128_221502_SO-50_436.795MHz_iq48k.wav").exists());
+        let trash = dir.join("share/Trash");
+        assert!(trash.join("files/20261128_221502_SO-50_436.795MHz_iq48k.wav").exists());
+        let info = std::fs::read_to_string(trash.join("info/20261128_221502_SO-50_436.795MHz.wav.trashinfo")).unwrap();
+        assert!(info.contains("Path=/") && info.contains("SO-50_436.795MHz.wav"), "{info}");
+        ix.rescan();
+        assert_eq!(ix.recs.len(), 1, "gone after a rescan too");
     }
 }

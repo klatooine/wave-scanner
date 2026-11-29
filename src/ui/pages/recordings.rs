@@ -44,11 +44,20 @@ pub fn recordings(app: &mut App, ui: &mut egui::Ui) {
         if ui.small_button("Clear filters").clicked() { app.rec_filter = Filter::default(); }
     });
     let shown: Vec<usize> = app.recs.recs.iter().enumerate().filter(|(_, r)| app.rec_filter.matches(r, &app.recs.meta(r), now)).map(|(i, _)| i).collect();
+    // delete everything shown (after a confirmation), e.g. all hiss tagged "noise"
+    if !shown.is_empty() && app.rec_delete.is_none() {
+        let filtered = shown.len() < app.recs.recs.len();
+        let label = if filtered { format!("Delete the {} shown…", shown.len()) } else { format!("Delete all {}…", shown.len()) };
+        if ui.small_button(RichText::new(label).color(RED)).on_hover_text("moves them to the trash; the filters above choose which").clicked() {
+            app.rec_delete = Some(shown.iter().map(|i| app.recs.recs[*i].rel.clone()).collect());
+        }
+    }
+    confirm_delete(app, ui);
     let total_secs: f32 = shown.iter().map(|i| app.recs.recs[*i].secs).sum();
     note(ui, &format!("{} of {} recordings · {} · in {}", shown.len(), app.recs.recs.len(), if total_secs < 120.0 { format!("{total_secs:.0} s") } else { format!("{:.0} min", total_secs / 60.0) }, app.engine.cfg.data_dir.display()));
     if let Some(e) = &app.player.error { ui.label(RichText::new(format!("⚠ {e}")).color(RED)); }
     // the selected recording
-    if let Some(sel) = app.rec_sel.clone() {
+    if let Some(sel) = app.rec_sel.clone().filter(|_| app.rec_delete.is_none()) {
         if let Some(r) = app.recs.recs.iter().find(|r| r.rel == sel).cloned() {
             ui.add_space(4.0);
             details(app, ui, &r);
@@ -132,6 +141,9 @@ fn details(app: &mut App, ui: &mut egui::Ui, r: &crate::recordings::Rec) {
             }
             if ui.small_button("Open folder").clicked() { crate::recordings::open_folder(&r.path); }
             if ui.small_button("Copy path").clicked() { ui.ctx().copy_text(r.path.display().to_string()); }
+            if ui.small_button(RichText::new("Delete…").color(RED)).on_hover_text("move this recording (and its IQ file) to the trash").clicked() {
+                app.rec_delete = Some(vec![r.rel.clone()]);
+            }
             if let (Some(f), Kind::Airband | Kind::Voice) = (r.freq_mhz, r.kind) {
                 if ui.small_button("Listen live here").on_hover_text("tune the radio to this frequency now").clicked() {
                     let demod = if r.label.contains("NFM") { Demod::Nfm } else if r.label.contains("WFM") { Demod::Wfm } else { Demod::Am };
@@ -176,6 +188,31 @@ fn details(app: &mut App, ui: &mut egui::Ui, r: &crate::recordings::Rec) {
             app.recs.save_meta();
         }
     });
+}
+
+/// "Move N recordings to the trash?" with Yes / Cancel, while `app.rec_delete` is set.
+fn confirm_delete(app: &mut App, ui: &mut egui::Ui) {
+    let Some(rels) = app.rec_delete.clone() else { return };
+    let mut close = false;
+    egui::Frame::new().fill(DANGER_BG).stroke(egui::Stroke::new(1.0, RED)).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let (bytes, files): (u64, usize) = app.recs.recs.iter().filter(|r| rels.contains(&r.rel)).fold((0, 0), |(b, n), r| (b + r.bytes + r.iq.as_ref().filter(|q| **q != r.path).and_then(|q| std::fs::metadata(q).ok()).map(|m| m.len()).unwrap_or(0), n + r.files().len()));
+        let what = if rels.len() == 1 { "this recording".to_string() } else { format!("{} recordings", rels.len()) };
+        ui.label(RichText::new(format!("Move {what} to the trash? {files} file(s), {:.1} MB. Tags and notes go with them.", bytes as f64 / 1e6)).color(WHITE));
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(RichText::new("Move to trash").color(RED).strong()).fill(PANEL2).stroke(egui::Stroke::new(1.0, RED))).clicked() {
+                for r in app.recs.recs.iter().filter(|r| rels.contains(&r.rel)) {
+                    if app.player.is_playing(&r.path) { app.player.stop(); }
+                }
+                app.recs.delete(&rels);
+                if app.rec_sel.as_ref().is_some_and(|s| rels.contains(s)) { app.rec_sel = None; }
+                close = true;
+            }
+            if ui.button("Cancel").clicked() { close = true; }
+            note(ui, "you can restore them from the file manager's trash");
+        });
+    });
+    if close { app.rec_delete = None; }
 }
 
 /// Overnight scheduler: start/stop, settings and the plan for the next hours.
