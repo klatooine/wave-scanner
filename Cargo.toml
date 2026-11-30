@@ -2,7 +2,7 @@
 name = "wave-scanner"
 version = "0.1.0"
 edition = "2021"
-description = "RTL-SDR multi-mode scanner: spectrum, ADS-B, Meteor-M LRPT, radio, ISM 433 — with a hacker UI"
+description = "RTL-SDR multi-mode receiver for Linux: spectrum, radio, ADS-B, ACARS/AIS/APRS/POCSAG/DMR, ISM, DVB-T and weather satellites"
 license = "GPL-2.0-or-later"
 
 [features]

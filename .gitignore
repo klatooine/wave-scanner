@@ -1,2 +1,4 @@
 target/
 *.cs16
+*.cu8
+*.bundle
