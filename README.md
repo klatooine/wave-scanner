@@ -88,7 +88,7 @@ sudo rmmod dvb_usb_rtl28xxu 2>/dev/null; rtl_test -t   # should find your dongle
 ## Build and run
 
 ```bash
-git clone https://github.com/<user>/wave-scanner.git
+git clone https://github.com/klatooine/wave-scanner.git
 cd wave-scanner
 cargo run --release                     # GUI
 cargo run --release -- --sim            # GUI with the RF simulator, no dongle needed
